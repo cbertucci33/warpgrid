@@ -341,6 +341,14 @@ public:
     uint8_t* kv_pool_mtp_kv = nullptr;
     std::vector<__nv_bfloat16*> kv_pool_df2_k;
     std::vector<__nv_bfloat16*> kv_pool_df2_v;
+    bool paged_kv = false;
+    int32_t* d_block_tables = nullptr;
+    int d_block_tables_stride = 0;
+    const int32_t* slot_block_table_dev(int slot_id) const {
+        return (paged_kv && d_block_tables)
+            ? d_block_tables + (size_t)slot_id * (size_t)d_block_tables_stride
+            : nullptr;
+    }
     std::vector<NemoChonkCudaBoundarySnapshot> snapshots;
     std::vector<NgramSuffixDrafter> ngram_drafters;
     std::vector<__nv_bfloat16**> d_gdp_q_conv_ptrs;
