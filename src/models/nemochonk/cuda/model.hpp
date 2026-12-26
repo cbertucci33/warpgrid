@@ -265,6 +265,8 @@ struct NemoChonkCudaBoundarySnapshot {
     std::vector<__nv_bfloat16*> gdp_k_conv;
     std::vector<__nv_bfloat16*> gdp_v_conv;
     std::vector<float*> gdp_ssm;
+    std::vector<__nv_bfloat16*> df2_k_cache;
+    std::vector<__nv_bfloat16*> df2_v_cache;
     __nv_bfloat16* mtp_last_hidden = nullptr;
 };
 
@@ -337,6 +339,8 @@ public:
     bool disable_vision = false;
     std::vector<uint8_t*> kv_pool_dsa_idx_k;
     std::vector<uint8_t*> kv_pool_dsa_kv;
+    std::vector<__nv_bfloat16*> kv_pool_df2_k;
+    std::vector<__nv_bfloat16*> kv_pool_df2_v;
     uint8_t* kv_pool_mtp_idx_k = nullptr;
     uint8_t* kv_pool_mtp_kv = nullptr;
     std::vector<__nv_bfloat16*> kv_pool_df2_k;
