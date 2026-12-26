@@ -3703,6 +3703,7 @@ void NemoChonkModel::invalidate_slot_graphs_local(int slot_id) {
     for (size_t bi = 0; bi < batch_graph_captured.size(); ++bi) batch_graph_captured[bi] = false;
 }
 
+
 void NemoChonkModel::clear_slot_vision(int slot_id) {
     if (tp_size > 1 && tp_rank == 0) {
         DsTpStepCmd cmd{};
@@ -7477,6 +7478,11 @@ void NemoChonkModel::forward_batch_verify_ragged_greedy(
     int B,
     int32_t* h_out_tokens) {
     if (B <= 0) return;
+    for (int b = 0; b < B; ++b) {
+        if (h_lens[b] < 0 || h_lens[b] > verify_cp_width) {
+            throw std::runtime_error("forward_batch_verify_ragged_greedy: slot length exceeds verify_cp_width");
+        }
+    }
     int total_rows = 0;
     for (int b = 0; b < B; ++b) total_rows += h_lens[b];
     if (total_rows <= 0) return;
@@ -7541,6 +7547,11 @@ void NemoChonkModel::forward_batch_verify_ragged_logits(
     int B,
     std::vector<float>& h_logits_flat) {
     if (B <= 0) return;
+    for (int b = 0; b < B; ++b) {
+        if (h_lens[b] < 0 || h_lens[b] > verify_cp_width) {
+            throw std::runtime_error("forward_batch_verify_ragged_logits: slot length exceeds verify_cp_width");
+        }
+    }
     int total_rows = 0;
     for (int b = 0; b < B; ++b) total_rows += h_lens[b];
     if (total_rows <= 0) return;
