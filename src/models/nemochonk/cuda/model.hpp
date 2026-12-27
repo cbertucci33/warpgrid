@@ -587,7 +587,11 @@ public:
     int effective_batch_draft_k(int B, int requested_k, bool = false) const {
         if (requested_k <= 0 || B <= 0) return 0;
         if (df2.loaded) {
-            return (B == 1) ? std::min(requested_k, draft_k) : 0;
+            // Allow DFlash2 speculation for batched decode (B>1) on single-GPU; the server has a
+            // DF2 batch draft/verify/commit path and draft_tokens_batch handles per-slot drafts.
+            // TP workers keep the B==1-only behavior (batch aux rows are not propagated there yet).
+            if (B > 1 && tp_size != 1) return 0;
+            return std::min(requested_k, draft_k);
         }
         if (mtp.loaded && tp_size == 1 && B <= max_slots) {
             if (B > 1 && !supports_heterogeneous_batch_verify()) return 0;
@@ -701,8 +705,11 @@ public:
             forward_batch_verify_ragged_greedy(h_tokens, h_slots, h_positions, h_lens.data(), B, h_out_tokens);
             return;
         }
-        for (int b = 0; b < B; ++b) {
+        // Descending order so slot 0's aux-tap rows (written at row 0 by every per-slot verify)
+        // are preserved until last; each slot b>0 copies them to rows [b*L, (b+1)*L).
+        for (int b = B - 1; b >= 0; --b) {
             forward_verify_greedy_slot(h_tokens + b * L, L, h_positions[b], h_out_tokens + b * L, h_slots[b]);
+            preserve_verify_aux_rows(b, L);
         }
     }
     void forward_batch_verify_ragged_greedy(
@@ -725,7 +732,7 @@ public:
         const std::vector<std::vector<std::pair<double, int32_t>>>* const* q_dists = nullptr,
         const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr) {
-        for (int b = 0; b < B; ++b) {
+        for (int b = B - 1; b >= 0; --b) {
             h_out_results[b] = forward_verify_sampled(
                 h_tokens + b * L, L, h_positions[b],
                 temps ? temps[b] : 0.0f, top_ps ? top_ps[b] : 1.0f, *rngs[b],
@@ -735,8 +742,10 @@ public:
                 min_ps ? min_ps[b] : 0.0f,
                 dry_trackers ? dry_trackers[b] : nullptr,
                 h_slots[b]);
+            preserve_verify_aux_rows(b, L);
         }
     }
+    void preserve_verify_aux_rows(int b, int L);
     template <typename... Args> void prepare_slot_mrope(Args&&...) {}
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }

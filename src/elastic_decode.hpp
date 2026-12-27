@@ -382,12 +382,14 @@ inline ElasticDecodePolicy elastic_policy_for(
             if (is_dflash2) {
                 p.max_solo_k = 15;
                 p.initial_solo_k = 7;
-                p.max_batch_k_c2 = 0;
-                p.max_batch_k_c4 = 0;
-                p.max_batch_k_hi = 0;
-                p.max_batch_spec_b = 1;
+                // DFlash2 batched decode: allow speculative drafting on concurrent slots too
+                // (server has the batch draft/verify/commit path; aux-tap rows are preserved per slot).
+                p.max_batch_k_c2 = kElasticMaxDraftK;
+                p.max_batch_k_c4 = kElasticMaxDraftK;
+                p.max_batch_k_hi = kElasticMaxDraftK;
+                p.max_batch_spec_b = 16;
                 p.max_total_verify_rows = 512;
-                p.allow_stochastic_batch = false;
+                p.allow_stochastic_batch = true;
                 p.allow_pause_to_zero = false;
             } else if (is_ngram) {
                 p.max_solo_k = 7;
