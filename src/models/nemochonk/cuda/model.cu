@@ -6471,6 +6471,20 @@ void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int k, int
     }
 }
 
+void NemoChonkModel::preserve_verify_aux_rows(int b, int L) {
+    if (!df2.loaded || !d_aux_taps || b <= 0 || L <= 0) return;
+    const int n_taps = (int)df2.cfg.target_layer_ids.size();
+    const size_t row_elems = (size_t)cfg.dim;
+    for (int tap = 0; tap < n_taps; ++tap) {
+        __nv_bfloat16* base = d_aux_taps + (size_t)tap * (size_t)df2_aux_stride * row_elems;
+        nc_cuda_check(cudaMemcpyAsync(
+            base + (size_t)b * (size_t)L * row_elems,
+            base,
+            (size_t)L * row_elems * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, stream), "df2_aux_row_copy");
+    }
+}
+
 void NemoChonkModel::forward_verify_greedy_slot(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id) {
     const int max_tv = (verify_cp_width > 0) ? verify_cp_width : 1;
     int Tv = std::min(T, max_tv);
