@@ -292,7 +292,7 @@ static void test_dflash2_paged_kv_store_and_block_attn() {
         h_kb[i] = __float2bfloat16(0.3f * cosf((float)i * 0.05f));
         h_vb[i] = __float2bfloat16(0.5f * sinf((float)i * 0.07f));
     }
-    auto ref_attn = [&](const std::vector<__nv_bfloat16>& out, float& max_err) {
+    auto ref_attn = [&](const std::vector<__nv_bfloat16>& out, float& max_err, const std::vector<int32_t>& bt) {
         const float scale = 1.0f / sqrtf((float)hd);
         max_err = 0.0f;
         for (int t = 0; t < blk; ++t) {
@@ -302,7 +302,8 @@ static void test_dflash2_paged_kv_store_and_block_attn() {
                 std::vector<float> scores;
                 std::vector<const __nv_bfloat16*> vptrs;
                 for (int kp = 0; kp < ap; ++kp) {
-                    const int phys = h_bt[kp / kv_block];
+                    const int phys = bt[kp / kv_block];
+                    if (phys < 0 || phys >= blocks) continue;
                     const size_t row = ((size_t)phys * kv_block + (kp % kv_block)) * kv_dim + (size_t)kvh * hd;
                     float dot = 0.0f;
                     for (int d = 0; d < hd; ++d) dot += __bfloat162float(qp[d]) * __bfloat162float(h_pk[row + d]);
@@ -364,7 +365,7 @@ static void test_dflash2_paged_kv_store_and_block_attn() {
     std::vector<__nv_bfloat16> h_out(h_q.size());
     CHECK_CUDA_TEST(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
     float err = 0.0f;
-    ref_attn(h_out, err);
+    ref_attn(h_out, err, h_bt);
     EXPECT_TRUE(err < 1.5e-2f);
 
     ink::dflash2_cuda::launch_block_attn_splitk(
@@ -372,13 +373,24 @@ static void test_dflash2_paged_kv_store_and_block_attn() {
         n_heads, n_kv, hd, n_splits, 0, d_bt, kv_block, (int)h_bt.size(), blocks);
     CHECK_CUDA_TEST(cudaDeviceSynchronize());
     CHECK_CUDA_TEST(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-    ref_attn(h_out, err);
+    ref_attn(h_out, err, h_bt);
     EXPECT_TRUE(err < 1.5e-2f);
 
     ink::dflash2_cuda::launch_block_attn(
         d_q, d_kb, d_vb, d_pk, d_pv, d_out, d_ap, blk, cap, 0,
         n_heads, n_kv, hd, 0, d_bad_bt, kv_block, (int)h_bad_bt.size(), blocks);
     CHECK_CUDA_TEST(cudaDeviceSynchronize());
+    CHECK_CUDA_TEST(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    ref_attn(h_out, err, h_bad_bt);
+    EXPECT_TRUE(err < 1.5e-2f);
+
+    ink::dflash2_cuda::launch_block_attn_splitk(
+        d_q, d_kb, d_vb, d_pk, d_pv, d_po, d_pml, d_out, d_ap, blk, cap, 0,
+        n_heads, n_kv, hd, n_splits, 0, d_bad_bt, kv_block, (int)h_bad_bt.size(), blocks);
+    CHECK_CUDA_TEST(cudaDeviceSynchronize());
+    CHECK_CUDA_TEST(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    ref_attn(h_out, err, h_bad_bt);
+    EXPECT_TRUE(err < 1.5e-2f);
 
     std::vector<__nv_bfloat16> h_sk(3 * kv_dim), h_sv(3 * kv_dim);
     for (size_t i = 0; i < h_sk.size(); ++i) {
