@@ -1,9 +1,26 @@
 #include "dflash2/cuda/engine.cuh"
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace ink {
+
+namespace {
+long long df2_meminfo_kb(const char* key) {
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[256];
+    long long v = -1;
+    const size_t klen = std::strlen(key);
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, key, klen) == 0) { std::sscanf(line + klen, "%lld", &v); break; }
+    }
+    std::fclose(f);
+    return v;
+}
+}  // namespace
 
 #define DF2_CHECK_CUDA(call) do { \
     cudaError_t _e = (call); \
@@ -399,11 +416,23 @@ void DFlash2CudaEngine::allocate_deferred_full_attention_caches() {
     }
     size_t free_bytes = 0, total_bytes = 0;
     DF2_CHECK_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
-    if (needed > free_bytes) {
+    // Unified-memory hosts (GB10 / DGX Spark) report cuda free as ~MemFree, which counts
+    // reclaimable page cache as unavailable; plan from /proc/meminfo MemAvailable instead.
+    size_t avail_bytes = free_bytes;
+    {
+        const long long mem_avail_kb = df2_meminfo_kb("MemAvailable:");
+        const long long mem_total_kb = df2_meminfo_kb("MemTotal:");
+        if (mem_avail_kb > 0 && mem_total_kb > 0 && total_bytes > 0) {
+            long long dt = mem_total_kb * 1024 - (long long)total_bytes;
+            if (dt < 0) dt = -dt;
+            if (dt <= (long long)total_bytes / 10) avail_bytes = (size_t)mem_avail_kb * 1024ull;
+        }
+    }
+    if (needed > avail_bytes) {
         throw std::runtime_error(
             "DFlash2CudaEngine: full-attention drafter caches need " + std::to_string(needed) +
-            " bytes but only " + std::to_string(free_bytes) +
-            " bytes are free; enable prefix caching (paged KV) or reduce context");
+            " bytes but only " + std::to_string(avail_bytes) +
+            " bytes are available; enable prefix caching (paged KV) or reduce context");
     }
     for (int l = 0; l < cfg.num_layers; ++l) {
         if (cfg.layer_window(l) > 0) continue;
