@@ -2,10 +2,17 @@
 #include "cuda/kernel_primitives.cuh"
 #include <cuda_fp8.h>
 #include <cmath>
+#include <stdexcept>
 
 namespace ink {
 
 namespace {
+
+inline void nc_check_block_table_args(const int32_t* block_tables, int num_kv_blocks) {
+    if (block_tables && num_kv_blocks <= 0) {
+        throw std::runtime_error("nemochonk DSA: block table requires num_kv_blocks > 0");
+    }
+}
 
 __device__ __forceinline__ float dsa_warp_sum(float v) {
     return wg_warp_reduce_sum_xor(v);
@@ -1094,6 +1101,7 @@ void launch_nemochonk_indexer_k_norm_cache_write(
     const int32_t* block_tables,
     int block_table_stride,
     int num_kv_blocks) {
+    nc_check_block_table_args(block_tables, num_kv_blocks);
     nemochonk_indexer_k_norm_cache_write_kernel<<<T, 32, 0, stream>>>(
         k, k_norm_w, k_norm_b, k_cache, start_pos, d_pos, head_dim, eps, amax_floor, k_cache_ptrs, d_slots,
         block_tables, block_table_stride, num_kv_blocks);
@@ -1119,6 +1127,7 @@ void launch_nemochonk_indexer_score_topk(
     const int32_t* block_tables,
     int block_table_stride,
     int num_kv_blocks) {
+    nc_check_block_table_args(block_tables, num_kv_blocks);
     int max_pos = (d_pos || d_slots) ? max_seq_len : (start_pos + T);
     if (max_pos > topk) {
         if (head_dim == 128 && n_heads > 0 && n_heads <= 16) {
@@ -1152,6 +1161,7 @@ void launch_nemochonk_kv_fp8_cache_write(
     const int32_t* block_tables,
     int block_table_stride,
     int num_kv_blocks) {
+    nc_check_block_table_args(block_tables, num_kv_blocks);
     nemochonk_kv_fp8_cache_write_kernel<<<T, 32, 0, stream>>>(
         k, v, kv_cache, start_pos, d_pos, head_dim, amax_floor, kv_cache_ptrs, d_slots,
         block_tables, block_table_stride, num_kv_blocks);
@@ -1176,6 +1186,7 @@ void launch_nemochonk_sparse_mqa_attn(
     const int32_t* block_tables,
     int block_table_stride,
     int num_kv_blocks) {
+    nc_check_block_table_args(block_tables, num_kv_blocks);
     if (head_dim == 256 && (n_heads & 7) == 0) {
         if (T < 8 && T <= max_splitk_t && topk >= 256 && d_splitk_out && d_splitk_ml) {
             constexpr int kSplits = 8;
