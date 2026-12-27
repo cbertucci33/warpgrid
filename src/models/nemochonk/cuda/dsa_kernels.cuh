@@ -63,6 +63,7 @@ void launch_nemochonk_indexer_score_topk(
     int head_dim,
     int topk,
     int max_seq_len,
+    int score_rows,
     cudaStream_t stream,
     uint8_t* const* k_cache_ptrs = nullptr,
     const int32_t* d_slots = nullptr,

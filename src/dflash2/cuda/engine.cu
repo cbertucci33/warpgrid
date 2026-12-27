@@ -19,6 +19,42 @@ namespace ink {
     } \
 } while (0)
 
+namespace {
+// Lazy draft-graph capture is confined to low anchor positions; long-context drafts run eagerly.
+static constexpr int kDf2GraphCaptureMaxPos = 8192;
+template <typename Body>
+bool df2_capture_graph_or_eager(cudaStream_t stream, cudaGraphExec_t* exec_out, Body&& body) {
+    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    try {
+        body();
+    } catch (...) {
+        // A capture runs nothing; unwind it and let the caller run the eager path (which will
+        // surface the real error if it persists).
+        cudaGraph_t tmp = nullptr;
+        cudaStreamEndCapture(stream, &tmp);
+        if (tmp) cudaGraphDestroy(tmp);
+        cudaGetLastError();
+        return false;
+    }
+    cudaGraph_t g = nullptr;
+    if (cudaStreamEndCapture(stream, &g) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    cudaGraphExec_t e = nullptr;
+    if (cudaGraphInstantiate(&e, g, nullptr, nullptr, 0) != cudaSuccess) {
+        cudaGetLastError();
+        cudaGraphDestroy(g);
+        return false;
+    }
+    cudaGraphDestroy(g);
+    *exec_out = e;
+    return true;
+}
+}
 DFlash2CudaEngine::~DFlash2CudaEngine() {
     for (auto& arr : draft_graphs) {
         for (auto& g : arr) {
@@ -645,16 +681,19 @@ void DFlash2CudaEngine::draft_tokens_batch(
             }
         };
 
-        if (use_cuda_graph && slot_id >= 0 && slot_id < (int)draft_graphs.size() && B >= 2 && B <= max_graph_block) {
+        if (use_cuda_graph && anchor_pos <= kDf2GraphCaptureMaxPos && slot_id >= 0 && slot_id < (int)draft_graphs.size() && B >= 2 && B <= max_graph_block) {
             if (!draft_graphs[(size_t)slot_id][B]) {
-                cudaGraph_t graph = nullptr;
-                DF2_CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-                run_draft_gpu();
-                DF2_CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
-                DF2_CHECK_CUDA(cudaGraphInstantiate(&draft_graphs[(size_t)slot_id][B], graph, nullptr, nullptr, 0));
-                DF2_CHECK_CUDA(cudaGraphDestroy(graph));
+                if (df2_capture_graph_or_eager(stream, &draft_graphs[(size_t)slot_id][B], [&]() { run_draft_gpu(); })) {
+                } else {
+                    use_cuda_graph = false;
+                    fprintf(stderr, "[dflash2] draft CUDA graph capture failed; continuing eagerly\n");
+                }
             }
-            DF2_CHECK_CUDA(cudaGraphLaunch(draft_graphs[(size_t)slot_id][B], stream));
+            if (draft_graphs[(size_t)slot_id][B]) {
+                DF2_CHECK_CUDA(cudaGraphLaunch(draft_graphs[(size_t)slot_id][B], stream));
+            } else {
+                run_draft_gpu();
+            }
         } else {
             run_draft_gpu();
         }
@@ -711,17 +750,20 @@ int DFlash2CudaEngine::draft_tree(
     };
 
     const int graph_key = (B - 1) * kMaxDf2TreeNodes + (T_cap - 1);
-    if (use_cuda_graph && slot_id >= 0 && slot_id < (int)draft_tree_graphs.size() &&
+    if (use_cuda_graph && anchor_pos <= kDf2GraphCaptureMaxPos && slot_id >= 0 && slot_id < (int)draft_tree_graphs.size() &&
         B >= 2 && B <= max_graph_block && graph_key >= 0 && graph_key < 256) {
         if (!draft_tree_graphs[(size_t)slot_id][(size_t)graph_key]) {
-            cudaGraph_t graph = nullptr;
-            DF2_CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-            run_tree_gpu();
-            DF2_CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
-            DF2_CHECK_CUDA(cudaGraphInstantiate(&draft_tree_graphs[(size_t)slot_id][(size_t)graph_key], graph, nullptr, nullptr, 0));
-            DF2_CHECK_CUDA(cudaGraphDestroy(graph));
+            if (df2_capture_graph_or_eager(stream, &draft_tree_graphs[(size_t)slot_id][(size_t)graph_key], [&]() { run_tree_gpu(); })) {
+            } else {
+                use_cuda_graph = false;
+                fprintf(stderr, "[dflash2] draft-tree CUDA graph capture failed; continuing eagerly\n");
+            }
         }
-        DF2_CHECK_CUDA(cudaGraphLaunch(draft_tree_graphs[(size_t)slot_id][(size_t)graph_key], stream));
+        if (draft_tree_graphs[(size_t)slot_id][(size_t)graph_key]) {
+            DF2_CHECK_CUDA(cudaGraphLaunch(draft_tree_graphs[(size_t)slot_id][(size_t)graph_key], stream));
+        } else {
+            run_tree_gpu();
+        }
     } else {
         run_tree_gpu();
     }

@@ -417,6 +417,111 @@ class OpenAIServer : public HttpServerBase {
             return false;
         };
 
+        // Pre-warm decode/speculative CUDA graphs at startup, for every slot and for batched
+        // decode, so no CUDA graph is captured while serving a request (the vLLM/sglang shape).
+        // WARPGRID_SKIP_WARMUP=1 opts out.
+        {
+            const char* skip_wu = std::getenv("WARPGRID_SKIP_WARMUP");
+            bool do_warmup = !(skip_wu && skip_wu[0] == '1' && skip_wu[1] == 0);
+            if constexpr (requires {
+                    model_.forward_and_greedy((const int32_t*)nullptr, 1, 0, 0);
+                    model_.commit_dspark_context(1, 0, 0);
+                    model_.draft_tokens(0, 0, 1, (int32_t*)nullptr, 0);
+                    model_.forward_batch_decode_greedy((const int32_t*)nullptr, (const int32_t*)nullptr,
+                                                       (const int32_t*)nullptr, 2, (int32_t*)nullptr);
+                    model_.forward_verify_greedy((const int32_t*)nullptr, 2, 1, (int32_t*)nullptr);
+                    model_.forward_batch_verify_greedy((const int32_t*)nullptr, (const int32_t*)nullptr,
+                                                       (const int32_t*)nullptr, 1, 2, (int32_t*)nullptr);
+                    model_.reset_cache(0);
+                    model_.supports_dspark_tree();
+                    model_.has_dspark_confidence();
+                    model_.max_dspark_slots();
+                    model_.max_batch_tokens;
+                    model_.max_seq_len;
+                    model_.draft_k;
+                    model_.dflash2_dir;
+                }) {
+            if (do_warmup && max_slots > 0 && model_.max_seq_len > 1) {
+                try {
+                    int max_wu_t = std::min({model_.supports_dspark_tree() ? kMaxDraftTokens : 6,
+                                             model_.draft_k > 0 ? (model_.draft_k + 1) : 1,
+                                             model_.max_batch_tokens, std::max(0, model_.max_seq_len - 1)});
+                    int wu_b = std::min({5, model_.draft_k, model_.max_batch_tokens, std::max(0, model_.max_seq_len - 1)});
+                    if (max_wu_t >= 1) {
+                        std::vector<int32_t> w_toks((size_t)std::max(kMaxDraftTokens, 32), 1);
+                        std::vector<int32_t> w_out((size_t)std::max(kMaxDraftTokens, 32), 0);
+                        std::vector<int32_t> w_drafts((size_t)std::max(kMaxDraftTokens, 32), 0);
+                        bool wu_blocks_ok = true;
+                        for (int ws = 0; ws < max_slots; ++ws) {
+                            if (!ensure_blocks(ws, max_wu_t + 2)) { wu_blocks_ok = false; break; }
+                        }
+                        if (wu_blocks_ok) {
+                            auto t_wu0 = std::chrono::steady_clock::now();
+                            for (int ws = 0; ws < max_slots; ++ws) {
+                                for (int rep = 0; rep < 2; ++rep) {
+                                    model_.forward_and_greedy(w_toks.data(), 1, 0, ws);
+                                }
+                                model_.commit_dspark_context(1, 0, ws);
+                            }
+                            if (wu_b >= 1) {
+                                int wb_start = !model_.dflash2_dir.empty() ? 1 : (model_.has_dspark_confidence() ? std::min(3, wu_b) : std::min(2, wu_b));
+                                for (int ws = 0; ws < max_slots; ++ws) {
+                                    for (int wb = wb_start; wb <= wu_b; ++wb) {
+                                        for (int rep = 0; rep < 2; ++rep) {
+                                            model_.draft_tokens(w_toks[0], 1, wb, w_drafts.data(), ws);
+                                        }
+                                    }
+                                }
+                            }
+                            for (int ws = 0; ws < max_slots; ++ws) {
+                                for (int wt = 2; wt <= max_wu_t; ++wt) {
+                                    for (int rep = 0; rep < 2; ++rep) {
+                                        if constexpr (requires {
+                                                model_.forward_batch_verify_greedy((const int32_t*)nullptr, (const int32_t*)nullptr,
+                                                                                   (const int32_t*)nullptr, 1, 2, (int32_t*)nullptr); }) {
+                                            int32_t w_slot = ws;
+                                            int32_t w_pos = 1;
+                                            model_.forward_batch_verify_greedy(w_toks.data(), &w_slot, &w_pos, 1, wt, w_out.data());
+                                        } else {
+                                            model_.forward_verify_greedy(w_toks.data(), wt, 1, w_out.data());
+                                        }
+                                    }
+                                }
+                            }
+                            for (int wbatch = 2; wbatch <= std::min(max_slots, 8); ++wbatch) {
+                                if (wbatch > model_.max_batch_tokens) break;
+                                std::vector<int32_t> b_toks((size_t)wbatch, 1), b_slots((size_t)wbatch, 0),
+                                                           b_pos((size_t)wbatch, 0), b_out((size_t)wbatch, 0);
+                                for (int i = 0; i < wbatch; ++i) b_slots[(size_t)i] = i;
+                                for (int rep = 0; rep < 2; ++rep) {
+                                    model_.forward_batch_decode_greedy(b_toks.data(), b_slots.data(), b_pos.data(), wbatch, b_out.data());
+                                }
+                            }
+                            for (int ws = 0; ws < max_slots; ++ws) {
+                                model_.reset_cache(ws);
+                                release_slot(ws);
+                            }
+                            double wu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wu0).count();
+                            fprintf(stderr, "[server] warmed up & captured decode/spec CUDA graphs (slots=%d, T=1..%d, draft B=%d, batch B=2..%d) in %.1f ms\n",
+                                    max_slots, max_wu_t, wu_b, std::min(max_slots, 8), wu_ms);
+                        } else {
+                            for (int ws = 0; ws < max_slots; ++ws) {
+                                if (!slot_blocks[ws].empty()) release_slot(ws);
+                            }
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    fprintf(stderr, "[server] startup warmup skipped: %s\n", e.what());
+                    for (int ws = 0; ws < max_slots; ++ws) {
+                        try {
+                            if (!slot_blocks[ws].empty()) release_slot(ws);
+                        } catch (...) {}
+                    }
+                }
+            }
+            }
+        }
+
         VcapCostTracker vcap_cost_tracker;
         int long_prompt_waits = 0;
 
