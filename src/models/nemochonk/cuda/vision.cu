@@ -220,6 +220,20 @@ void launch_nemochonk_vision_scatter(
 
 NemoChonkVisionCuda::~NemoChonkVisionCuda() {
     for (void* p : allocs) cudaFree(p);
+    if (image_scratch) { cudaFree(image_scratch); image_scratch = nullptr; }
+    image_scratch_bytes = 0;
+}
+
+uint8_t* NemoChonkVisionCuda::ensure_image_scratch(size_t nbytes) {
+    if (nbytes > image_scratch_bytes) {
+        if (image_scratch) { cudaFree(image_scratch); image_scratch = nullptr; }
+        image_scratch_bytes = 0;
+        void* p = nullptr;
+        CHECK_CUDA_V(cudaMalloc(&p, nbytes));
+        image_scratch = static_cast<uint8_t*>(p);
+        image_scratch_bytes = nbytes;
+    }
+    return image_scratch;
 }
 
 bool NemoChonkVisionCuda::try_load(SafetensorsFile& st, const NemoChonkConfig& cfg, std::vector<uint8_t>& scratch,
@@ -243,9 +257,17 @@ bool NemoChonkVisionCuda::try_load(SafetensorsFile& st, const NemoChonkConfig& c
     rope_theta = vc.rope_theta;
     has_pre_mm_norm = vc.add_pre_mm_projector_layer_norm;
 
+    (void)take_ownership;
     auto ld = [&](const std::string& name) -> __nv_bfloat16* {
-        void* p = st.load_to_gpu(name, scratch);
-        if (take_ownership) allocs.push_back(p);
+        const auto& m = st.info(name);
+        void* p = nullptr;
+        CHECK_CUDA_V(cudaMalloc(&p, m.nbytes));
+        if (m.nbytes > 0) {
+            if (scratch.size() < m.nbytes) scratch.resize(m.nbytes);
+            st.pread_slice(name, 0, scratch.data(), m.nbytes);
+            CHECK_CUDA_V(cudaMemcpy(p, scratch.data(), m.nbytes, cudaMemcpyHostToDevice));
+        }
+        allocs.push_back(p);
         return reinterpret_cast<__nv_bfloat16*>(p);
     };
 
@@ -292,47 +314,40 @@ void NemoChonkVisionCuda::encode_image(
     const int D = hidden_size;
     const int M_D = (merge_size * merge_size) * D;
 
-    float* d_patches_f32 = nullptr;
-    __nv_bfloat16 *d_patches = nullptr, *d_patch_out = nullptr, *d_hidden = nullptr, *d_norm = nullptr;
-    __nv_bfloat16 *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_attn = nullptr, *d_proj = nullptr;
-    __nv_bfloat16 *d_gate = nullptr, *d_up = nullptr, *d_mlp = nullptr;
-    __nv_bfloat16 *d_merged = nullptr, *d_proj_h = nullptr;
-    cublasHandle_t local_cublas = nullptr;
-    auto cleanup = [&]() {
-        cudaFree(d_patches_f32); cudaFree(d_patches); cudaFree(d_patch_out);
-        cudaFree(d_hidden); cudaFree(d_norm); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v);
-        cudaFree(d_attn); cudaFree(d_proj); cudaFree(d_gate); cudaFree(d_up); cudaFree(d_mlp);
-        cudaFree(d_merged); cudaFree(d_proj_h);
-        if (local_cublas) { cublasDestroy(local_cublas); local_cublas = nullptr; }
-    };
-    struct VisionCleanup {
-        decltype(cleanup)& f;
-        ~VisionCleanup() { f(); }
-    } cleanup_guard{cleanup};
+    auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~(size_t)255u; };
+    const size_t sz_patches_f32 = img.patches_f32.size() * sizeof(float);
+    const size_t sz_feat = (size_t)N * (size_t)feat * sizeof(__nv_bfloat16);
+    const size_t sz_n_d = (size_t)N * (size_t)D * sizeof(__nv_bfloat16);
+    const size_t sz_inter = (size_t)N * (size_t)inter_size * sizeof(__nv_bfloat16);
+    const size_t sz_merged = (size_t)M_tok * (size_t)M_D * sizeof(__nv_bfloat16);
+    const size_t need = align256(sz_patches_f32) + align256(sz_feat) + 8u * align256(sz_n_d) +
+                        3u * align256(sz_inter) + 2u * align256(sz_merged);
+    uint8_t* ws = ensure_image_scratch(need);
+    size_t ws_off = 0;
+    auto carve = [&](size_t sz) -> uint8_t* { uint8_t* p = ws + ws_off; ws_off += align256(sz); return p; };
 
-    CHECK_CUDA_V(cudaMalloc(&d_patches_f32, img.patches_f32.size() * sizeof(float)));
-    CHECK_CUDA_V(cudaMalloc(&d_patches, (size_t)N * feat * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_patch_out, (size_t)N * D * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_hidden, (size_t)N * D * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_norm, (size_t)N * D * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_q, (size_t)N * D * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_k, (size_t)N * D * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_v, (size_t)N * D * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_attn, (size_t)N * D * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_proj, (size_t)N * D * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_gate, (size_t)N * inter_size * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_up, (size_t)N * inter_size * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_mlp, (size_t)N * inter_size * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_merged, (size_t)M_tok * M_D * sizeof(__nv_bfloat16)));
-    CHECK_CUDA_V(cudaMalloc(&d_proj_h, (size_t)M_tok * M_D * sizeof(__nv_bfloat16)));
+    float* d_patches_f32 = reinterpret_cast<float*>(carve(sz_patches_f32));
+    __nv_bfloat16* d_patches = reinterpret_cast<__nv_bfloat16*>(carve(sz_feat));
+    __nv_bfloat16* d_patch_out = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
+    __nv_bfloat16* d_hidden = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
+    __nv_bfloat16* d_norm = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
+    __nv_bfloat16* d_q = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
+    __nv_bfloat16* d_k = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
+    __nv_bfloat16* d_v = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
+    __nv_bfloat16* d_attn = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
+    __nv_bfloat16* d_proj = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
+    __nv_bfloat16* d_gate = reinterpret_cast<__nv_bfloat16*>(carve(sz_inter));
+    __nv_bfloat16* d_up = reinterpret_cast<__nv_bfloat16*>(carve(sz_inter));
+    __nv_bfloat16* d_mlp = reinterpret_cast<__nv_bfloat16*>(carve(sz_inter));
+    __nv_bfloat16* d_merged = reinterpret_cast<__nv_bfloat16*>(carve(sz_merged));
+    __nv_bfloat16* d_proj_h = reinterpret_cast<__nv_bfloat16*>(carve(sz_merged));
 
-    CHECK_CUBLAS_V(cublasCreate(&local_cublas));
-    CHECK_CUBLAS_V(cublasSetStream(local_cublas, stream));
+    CHECK_CUBLAS_V(cublasSetStream(cublas, stream));
     auto gemm = [&](const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y, int M, int N_out, int K,
                     const char* stage) {
         float alpha = 1.0f, beta = 0.0f;
         cublasStatus_t st = cublasGemmEx(
-            local_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
             N_out, M, K, &alpha,
             W, CUDA_R_16BF, K,
             X, CUDA_R_16BF, K, &beta,
