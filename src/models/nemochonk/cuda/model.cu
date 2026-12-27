@@ -3021,6 +3021,16 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     batch_graphs.assign((size_t)(max_slots + 1), nullptr);
     batch_graph_execs.assign((size_t)(max_slots + 1), nullptr);
     batch_graph_captured.assign((size_t)(max_slots + 1), false);
+    if (vision.loaded) {
+        // Preallocate bounded per-slot vision buffers so image requests never allocate at request time.
+        constexpr int kInitialVisCap = 4096;
+        for (int s = 0; s < max_slots; ++s) {
+            auto& vsl = slots[(size_t)s];
+            vsl.d_vis_embeds = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)kInitialVisCap * (size_t)cfg.dim * sizeof(__nv_bfloat16)));
+            vsl.d_vis_pos = reinterpret_cast<int32_t*>(gpu_alloc((size_t)kInitialVisCap * sizeof(int32_t)));
+            vsl.vis_cap = kInitialVisCap;
+        }
+    }
 
     const int elastic_min_t = supports_mtp_tap_ring()
         ? std::max(kMtpTapRingCap, max_packed_verify_rows)
@@ -3616,13 +3626,81 @@ void NemoChonkModel::execute_reset_cache_local(int slot_id) {
 
 void NemoChonkModel::clear_slot_vision_local(int slot_id) {
     if (slot_id < 0 || slot_id >= (int)slots.size()) return;
+    // Buffers are preallocated at load and kept for the slot's lifetime; only the count resets.
+    slots[(size_t)slot_id].vis_count = 0;
+}
+
+void NemoChonkModel::invalidate_slot_graphs_local(int slot_id) {
+    if (slot_id < 0 || slot_id >= (int)slots.size()) return;
     auto& sl = slots[(size_t)slot_id];
-    if (sl.d_vis_embeds || sl.d_vis_pos) {
-        nc_cuda_check(cudaStreamSynchronize(stream), "vision_clear_sync");
-        if (sl.d_vis_embeds) { cudaFree(sl.d_vis_embeds); sl.d_vis_embeds = nullptr; }
-        if (sl.d_vis_pos) { cudaFree(sl.d_vis_pos); sl.d_vis_pos = nullptr; }
+    nc_cuda_check(cudaStreamSynchronize(stream), "slot_graph_invalidate_sync");
+    if (sl.decode_graph_exec) cudaGraphExecDestroy(sl.decode_graph_exec);
+    if (sl.decode_graph) cudaGraphDestroy(sl.decode_graph);
+    sl.decode_graph_exec = nullptr;
+    sl.decode_graph = nullptr;
+    sl.decode_graph_captured = false;
+    if (sl.decode_logits_graph_exec) cudaGraphExecDestroy(sl.decode_logits_graph_exec);
+    if (sl.decode_logits_graph) cudaGraphDestroy(sl.decode_logits_graph);
+    sl.decode_logits_graph_exec = nullptr;
+    sl.decode_logits_graph = nullptr;
+    sl.decode_logits_graph_captured = false;
+    for (int i = 0; i <= kMaxVerifyT; ++i) {
+        if (sl.verify_graph_execs[i]) cudaGraphExecDestroy(sl.verify_graph_execs[i]);
+        if (sl.verify_graphs[i]) cudaGraphDestroy(sl.verify_graphs[i]);
+        if (sl.verify_logits_graph_execs[i]) cudaGraphExecDestroy(sl.verify_logits_graph_execs[i]);
+        if (sl.verify_logits_graphs[i]) cudaGraphDestroy(sl.verify_logits_graphs[i]);
+        if (sl.tree_verify_graph_execs[i]) cudaGraphExecDestroy(sl.tree_verify_graph_execs[i]);
+        if (sl.tree_verify_graphs[i]) cudaGraphDestroy(sl.tree_verify_graphs[i]);
+        if (sl.tree_verify_logits_graph_execs[i]) cudaGraphExecDestroy(sl.tree_verify_logits_graph_execs[i]);
+        if (sl.tree_verify_logits_graphs[i]) cudaGraphDestroy(sl.tree_verify_logits_graphs[i]);
+        sl.verify_graph_execs[i] = nullptr;
+        sl.verify_graphs[i] = nullptr;
+        sl.verify_graph_captured[i] = false;
+        sl.verify_logits_graph_execs[i] = nullptr;
+        sl.verify_logits_graphs[i] = nullptr;
+        sl.verify_logits_graph_captured[i] = false;
+        sl.tree_verify_graph_execs[i] = nullptr;
+        sl.tree_verify_graphs[i] = nullptr;
+        sl.tree_verify_graph_captured[i] = false;
+        sl.tree_verify_logits_graph_execs[i] = nullptr;
+        sl.tree_verify_logits_graphs[i] = nullptr;
+        sl.tree_verify_logits_graph_captured[i] = false;
     }
-    sl.vis_count = 0;
+    for (int i = 0; i < kMaxVerifyT; ++i) {
+        if (sl.mtp_draft_graph_execs[i]) cudaGraphExecDestroy(sl.mtp_draft_graph_execs[i]);
+        if (sl.mtp_draft_graphs[i]) cudaGraphDestroy(sl.mtp_draft_graphs[i]);
+        if (sl.mtp_sampled_draft_graph_execs[i]) cudaGraphExecDestroy(sl.mtp_sampled_draft_graph_execs[i]);
+        if (sl.mtp_sampled_draft_graphs[i]) cudaGraphDestroy(sl.mtp_sampled_draft_graphs[i]);
+        sl.mtp_draft_graph_execs[i] = nullptr;
+        sl.mtp_draft_graphs[i] = nullptr;
+        sl.mtp_draft_graph_captured[i] = false;
+        sl.mtp_sampled_draft_graph_execs[i] = nullptr;
+        sl.mtp_sampled_draft_graphs[i] = nullptr;
+        sl.mtp_sampled_draft_graph_captured[i] = false;
+    }
+    for (int i = 0; i <= kMaxMtpTreeNodes; ++i) {
+        if (sl.mtp_tree_draft_graph_execs[i]) cudaGraphExecDestroy(sl.mtp_tree_draft_graph_execs[i]);
+        if (sl.mtp_tree_draft_graphs[i]) cudaGraphDestroy(sl.mtp_tree_draft_graphs[i]);
+        sl.mtp_tree_draft_graph_execs[i] = nullptr;
+        sl.mtp_tree_draft_graphs[i] = nullptr;
+        sl.mtp_tree_draft_graph_captured[i] = false;
+    }
+    for (int t = 0; t <= kMaxVerifyT; ++t) {
+        for (int b = 0; b < kMaxVerifyT; ++b) {
+            if (sl.mtp_chain_graph_execs[t][b]) cudaGraphExecDestroy(sl.mtp_chain_graph_execs[t][b]);
+            if (sl.mtp_chain_graphs[t][b]) cudaGraphDestroy(sl.mtp_chain_graphs[t][b]);
+            sl.mtp_chain_graph_execs[t][b] = nullptr;
+            sl.mtp_chain_graphs[t][b] = nullptr;
+            sl.mtp_chain_graph_captured[t][b] = false;
+        }
+    }
+    for (size_t bi = 0; bi < batch_graphs.size(); ++bi) {
+        if (batch_graph_execs[bi]) cudaGraphExecDestroy(batch_graph_execs[bi]);
+        if (batch_graphs[bi]) cudaGraphDestroy(batch_graphs[bi]);
+        batch_graph_execs[bi] = nullptr;
+        batch_graphs[bi] = nullptr;
+    }
+    for (size_t bi = 0; bi < batch_graph_captured.size(); ++bi) batch_graph_captured[bi] = false;
 }
 
 void NemoChonkModel::clear_slot_vision(int slot_id) {
@@ -3658,8 +3736,19 @@ void NemoChonkModel::prepare_slot_vision_local(
     }
     if (total_vis <= 0) return;
     const int D = cfg.dim;
-    nc_cuda_check(cudaMalloc(&sl.d_vis_embeds, (size_t)total_vis * D * sizeof(__nv_bfloat16)), "vis_embeds_alloc");
-    nc_cuda_check(cudaMalloc(&sl.d_vis_pos, (size_t)total_vis * sizeof(int32_t)), "vis_pos_alloc");
+    if (total_vis > sl.vis_cap) {
+        nc_cuda_check(cudaStreamSynchronize(stream), "vis_grow_sync");
+        invalidate_slot_graphs_local(slot_id);
+        if (sl.d_vis_embeds) cudaFree(sl.d_vis_embeds);
+        if (sl.d_vis_pos) cudaFree(sl.d_vis_pos);
+        sl.d_vis_embeds = nullptr;
+        sl.d_vis_pos = nullptr;
+        sl.vis_cap = 0;
+        const int grow_cap = std::max(total_vis, 8192);
+        nc_cuda_check(cudaMalloc(&sl.d_vis_embeds, (size_t)grow_cap * D * sizeof(__nv_bfloat16)), "vis_embeds_alloc");
+        nc_cuda_check(cudaMalloc(&sl.d_vis_pos, (size_t)grow_cap * sizeof(int32_t)), "vis_pos_alloc");
+        sl.vis_cap = grow_cap;
+    }
     nc_cuda_check(cudaMemcpyAsync(sl.d_vis_pos, pos_list.data(), (size_t)total_vis * sizeof(int32_t),
                                   cudaMemcpyHostToDevice, stream), "vis_pos_copy");
     int offset = 0;
@@ -4853,7 +4942,7 @@ void NemoChonkModel::run_forward_chunk(
     if (sl.vis_count > 0 && sl.d_vis_embeds && sl.d_vis_pos) {
         launch_nemochonk_vision_scatter(
             d_streams, sl.d_vis_embeds, sl.d_vis_pos, sl.vis_count,
-            start_pos, T, D, R, stream);
+            start_pos, T, D, R, stream, d_pos_ptr);
     }
 
     struct PoolChunkReq {

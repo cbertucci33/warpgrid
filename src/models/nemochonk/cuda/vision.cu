@@ -189,13 +189,15 @@ __global__ void nemochonk_vision_scatter_streams(
     __nv_bfloat16* __restrict__ streams,
     const __nv_bfloat16* __restrict__ vis_embeds,
     const int32_t* __restrict__ vis_positions,
-    int n_vis, int start_pos, int T, int dim, int R)
+    int n_vis, int start_pos, int T, int dim, int R,
+    const int32_t* __restrict__ d_pos)
 {
     int k = blockIdx.x;
     if (k >= n_vis) return;
+    int base_pos = d_pos ? d_pos[0] : start_pos;
     int pos = vis_positions[k];
-    if (pos < start_pos || pos >= start_pos + T) return;
-    int t = pos - start_pos;
+    if (pos < base_pos || pos >= base_pos + T) return;
+    int t = pos - base_pos;
     const __nv_bfloat16* src = vis_embeds + (int64_t)k * dim;
     __nv_bfloat16* base = streams + (int64_t)t * R * dim;
     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
@@ -208,11 +210,12 @@ void launch_nemochonk_vision_scatter(
     __nv_bfloat16* streams,
     const __nv_bfloat16* vis_embeds,
     const int32_t* vis_positions,
-    int n_vis, int start_pos, int T, int dim, int num_residuals, cudaStream_t stream)
+    int n_vis, int start_pos, int T, int dim, int num_residuals, cudaStream_t stream,
+    const int32_t* d_pos)
 {
     if (n_vis <= 0) return;
     nemochonk_vision_scatter_streams<<<n_vis, 256, 0, stream>>>(
-        streams, vis_embeds, vis_positions, n_vis, start_pos, T, dim, num_residuals);
+        streams, vis_embeds, vis_positions, n_vis, start_pos, T, dim, num_residuals, d_pos);
 }
 
 NemoChonkVisionCuda::~NemoChonkVisionCuda() {
