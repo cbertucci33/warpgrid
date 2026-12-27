@@ -422,12 +422,20 @@ void DFlash2CudaEngine::allocate_deferred_full_attention_caches() {
     size_t avail_bytes = free_bytes;
     {
         const long long mem_avail_kb = df2_meminfo_kb("MemAvailable:");
-        const long long mem_total_kb = df2_meminfo_kb("MemTotal:");
-        if (mem_avail_kb > 0 && mem_total_kb > 0 && total_bytes > 0) {
-            long long dt = mem_total_kb * 1024 - (long long)total_bytes;
-            if (dt < 0) dt = -dt;
-            if (dt <= (long long)total_bytes / 10) avail_bytes = (size_t)mem_avail_kb * 1024ull;
+        int integrated = -1;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0) != cudaSuccess) integrated = -1;
+        bool unified = false;
+        if (integrated >= 0) {
+            unified = (integrated != 0);
+        } else if (mem_avail_kb > 0 && total_bytes > 0) {
+            const long long mem_total_kb = df2_meminfo_kb("MemTotal:");
+            if (mem_total_kb > 0) {
+                long long dt = mem_total_kb * 1024 - (long long)total_bytes;
+                if (dt < 0) dt = -dt;
+                unified = dt <= (long long)total_bytes / 10;
+            }
         }
+        if (unified && mem_avail_kb > 0) avail_bytes = (size_t)mem_avail_kb * 1024ull;
     }
     if (needed > avail_bytes) {
         throw std::runtime_error(
