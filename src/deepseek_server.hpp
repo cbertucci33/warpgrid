@@ -472,41 +472,74 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             return false;
         };
 
-        // Pre-warm decode & speculative CUDA graphs at startup so the first request pays zero capture latency.
+        // Pre-warm decode & speculative CUDA graphs at startup, for every slot and for batched
+        // decode, so no CUDA graph is ever captured while serving a request (the vLLM/sglang shape).
         const char* skip_wu = std::getenv("WARPGRID_SKIP_WARMUP");
-        bool do_warmup = !(skip_wu && skip_wu[0] == '1' && skip_wu[1] == '\0');
+        bool do_warmup = !(skip_wu && skip_wu[0] == '1' && skip_wu[1] == 0);
         int max_wu_t = std::min({model_.supports_dspark_tree() ? kMaxDraftTokens : 6, model_.supports_dspark_tree() ? kMaxDraftTokens : (model_.draft_k + 1), model_.max_batch_tokens, std::max(0, model_.max_seq_len - 1)});
         int wu_b = std::min({5, model_.draft_k, model_.max_batch_tokens, std::max(0, model_.max_seq_len - 1)});
-        if (do_warmup && model_.draft_k > 0 && model_.max_dspark_slots() > 0 && max_slots > 0 &&
-            model_.dflash2_dir.empty() && max_wu_t >= 1 && wu_b >= 1 && ensure_blocks(0, max_wu_t + 2)) {
-            auto t_wu0 = std::chrono::steady_clock::now();
-            int32_t w_toks[kMaxDraftTokens] = {1, 1, 1, 1, 1, 1, 1, 1};
-            int32_t w_out[kMaxDraftTokens] = {};
-            int32_t w_drafts[kMaxDraftTokens] = {};
-            // Two passes per shape: pass 0 warms lazy scratch/cuBLAS, pass 1 captures the CUDA graph.
-            for (int rep = 0; rep < 2; ++rep) {
-                model_.forward_and_greedy(w_toks, 1, 0, 0);
+        if (do_warmup && model_.draft_k > 0 && model_.max_dspark_slots() > 0 && max_slots > 0 && max_wu_t >= 1 && wu_b >= 1) {
+            bool wu_blocks_ok = true;
+            int wu_allocated = 0;
+            for (int ws = 0; ws < max_slots; ++ws) {
+                if (!ensure_blocks(ws, max_wu_t + 2)) { wu_blocks_ok = false; break; }
+                ++wu_allocated;
             }
-            model_.commit_dspark_context(1, 0);
-            int wb_start = model_.has_dspark_confidence() ? std::min(3, wu_b) : std::min(2, wu_b);
-            for (int wb = wb_start; wb <= wu_b; ++wb) {
-                for (int rep = 0; rep < 2; ++rep) {
-                    model_.draft_tokens(w_toks[0], 1, wb, w_drafts, 0);
+            if (!wu_blocks_ok) {
+                for (int ws = 0; ws < max_slots; ++ws) {
+                    if (!slot_blocks[ws].empty()) release_slot(ws);
                 }
             }
-            for (int wt = 2; wt <= max_wu_t; ++wt) {
-                for (int rep = 0; rep < 2; ++rep) {
-                    model_.forward_verify_greedy(w_toks, wt, 1, w_out);
+            if (wu_blocks_ok) {
+                auto t_wu0 = std::chrono::steady_clock::now();
+                int32_t w_toks[kMaxDraftTokens];
+                int32_t w_out[kMaxDraftTokens] = {};
+                int32_t w_drafts[kMaxDraftTokens] = {};
+                for (int i = 0; i < kMaxDraftTokens; ++i) w_toks[i] = 1;
+                // Two passes per shape: pass 0 warms lazy scratch/cuBLAS, pass 1 captures the CUDA graph.
+                for (int ws = 0; ws < max_slots; ++ws) {
+                    for (int rep = 0; rep < 2; ++rep) {
+                        model_.forward_and_greedy(w_toks, 1, 0, ws);
+                    }
+                    model_.commit_dspark_context(1, 0, ws);
                 }
+                int wb_start = !model_.dflash2_dir.empty() ? 1 : (model_.has_dspark_confidence() ? std::min(3, wu_b) : std::min(2, wu_b));
+                for (int ws = 0; ws < max_slots; ++ws) {
+                    for (int wb = wb_start; wb <= wu_b; ++wb) {
+                        for (int rep = 0; rep < 2; ++rep) {
+                            model_.draft_tokens(w_toks[0], 1, wb, w_drafts, ws);
+                        }
+                    }
+                    for (int wt = 2; wt <= max_wu_t; ++wt) {
+                        for (int rep = 0; rep < 2; ++rep) {
+                            int32_t w_slot = ws;
+                            int32_t w_pos = 1;
+                            model_.forward_batch_verify_greedy(w_toks, &w_slot, &w_pos, 1, wt, w_out);
+                        }
+                    }
+                }
+                for (int wbatch = 2; wbatch <= std::min({max_slots, kMaxBatchSlots, (int)model_.max_batch_tokens}); ++wbatch) {
+                    int32_t b_toks[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+                    int32_t b_slots[8] = {};
+                    int32_t b_pos[8] = {};
+                    int32_t b_out[8] = {};
+                    for (int i = 0; i < wbatch; ++i) { b_slots[i] = i; b_pos[i] = 0; }
+                    for (int rep = 0; rep < 2; ++rep) {
+                        model_.forward_batch_decode_greedy(b_toks, b_slots, b_pos, wbatch, b_out);
+                    }
+                }
+                for (int ws = 0; ws < max_slots; ++ws) {
+                    model_.reset_cache(ws);
+                    release_slot(ws);
+                    if (slot_pc_info.enabled) slot_pc.clear_slot(ws);
+                    slot_dspark_valid[ws] = false;
+                    slot_dspark_start[ws] = -1;
+                    slot_dspark_written[ws] = 0;
+                }
+                double wu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wu0).count();
+                fprintf(stderr, "[server] warmed up & captured decode/spec CUDA graphs (slots=%d, T=1..%d, draft B=%d, batch B=2..%d) in %.1f ms\n",
+                        max_slots, max_wu_t, wu_b, std::min({max_slots, kMaxBatchSlots, (int)model_.max_batch_tokens}), wu_ms);
             }
-            release_slot(0);
-            if (slot_pc_info.enabled) slot_pc.clear_slot(0);
-            slot_dspark_valid[0] = false;
-            slot_dspark_start[0] = -1;
-            slot_dspark_written[0] = 0;
-            double wu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wu0).count();
-            fprintf(stderr, "[server] warmed up & captured decode/spec CUDA graphs (T=1..%d, draft B=%d) in %.1f ms\n",
-                    max_wu_t, wu_b, wu_ms);
         }
 
         const char* spec_timing_env = std::getenv("WARPGRID_SPEC_TIMING");

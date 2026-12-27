@@ -505,7 +505,7 @@ static void test_dsa_indexer_and_sparse_mqa() {
     float w_sc = 1.0f / std::sqrt((float)idx_dim * (float)idx_heads);
     ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
     ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_ik_cache, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0);
-    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0, 0);
     ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_kv_cache, T, 0, nullptr, head_dim, 0.0f, 0);
     ink::launch_nemochonk_sparse_mqa_attn(d_q, d_kv_cache, d_topk, d_out, T, n_heads, head_dim, topk, 1.0f / 16.0f, 0);
     CHECK_CUDA(cudaDeviceSynchronize());
@@ -699,7 +699,7 @@ static void test_dsa_indexer_topk_exceeds_seq() {
     float w_sc = 1.0f / std::sqrt((float)idx_dim * (float)idx_heads);
     ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
     ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_ik_cache, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0);
-    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0, 0);
     CHECK_CUDA(cudaDeviceSynchronize());
 
     std::vector<int32_t> got_topk(T * topk);
@@ -715,6 +715,68 @@ static void test_dsa_indexer_topk_exceeds_seq() {
     cudaFree(d_iq); cudaFree(d_ik); cudaFree(d_iw); cudaFree(d_knw); cudaFree(d_knb);
     cudaFree(d_iq_fp8); cudaFree(d_ik_cache); cudaFree(d_iw_sc); cudaFree(d_scores); cudaFree(d_topk);
     printf("[PASS] test_dsa_indexer_topk_exceeds_seq\n");
+    ++g_pass;
+}
+
+static void test_dsa_indexer_tiled_score_rows() {
+    // T > score_rows exercises the tiled score/select path (prefill T up to max_chunk).
+    const int T = 600, idx_heads = 4, idx_dim = 128, topk = 16, max_seq = 1024, rows = 256;
+    std::mt19937 rng(654);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<__nv_bfloat16> h_iq(T * idx_heads * idx_dim), h_ik(T * idx_dim), h_iw(T * idx_heads);
+    std::vector<__nv_bfloat16> h_knw(idx_dim, f32_to_bf16(1.0f)), h_knb(idx_dim, f32_to_bf16(0.0f));
+    for (auto& x : h_iq) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_ik) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_iw) x = f32_to_bf16(1.0f);
+    __nv_bfloat16 *d_iq, *d_ik, *d_iw, *d_knw, *d_knb;
+    uint8_t *d_iq_fp8, *d_ik_cache;
+    float *d_iw_sc, *d_scores;
+    int32_t *d_topk_ref, *d_topk_tiled;
+    CHECK_CUDA(cudaMalloc(&d_iq, h_iq.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_ik, h_ik.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_iw, h_iw.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_knw, idx_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_knb, idx_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_iq_fp8, (size_t)T * idx_heads * idx_dim));
+    CHECK_CUDA(cudaMalloc(&d_ik_cache, (size_t)max_seq * ink::kNemoChonkIndexerRowBytes));
+    CHECK_CUDA(cudaMalloc(&d_iw_sc, (size_t)T * idx_heads * 4));
+    CHECK_CUDA(cudaMalloc(&d_scores, (size_t)std::max(T, rows) * max_seq * 4));
+    CHECK_CUDA(cudaMalloc(&d_topk_ref, (size_t)T * topk * 4));
+    CHECK_CUDA(cudaMalloc(&d_topk_tiled, (size_t)T * topk * 4));
+    CHECK_CUDA(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ik, h_ik.data(), h_ik.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_knw, h_knw.data(), idx_dim * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_knb, h_knb.data(), idx_dim * 2, cudaMemcpyHostToDevice));
+    float w_sc = 1.0f / std::sqrt((float)idx_dim * (float)idx_heads);
+    ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_ik_cache, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk_ref, T, 0, nullptr,
+                                             idx_heads, idx_dim, topk, max_seq, 0, 0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemset(d_scores, 0xFF, (size_t)rows * max_seq * 4));
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk_tiled, T, 0, nullptr,
+                                             idx_heads, idx_dim, topk, max_seq, rows, 0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<int32_t> ref(T * topk), tiled(T * topk);
+    CHECK_CUDA(cudaMemcpy(ref.data(), d_topk_ref, ref.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(tiled.data(), d_topk_tiled, tiled.size() * 4, cudaMemcpyDeviceToHost));
+    bool ok = true;
+    for (int t = 0; t < T && ok; ++t) {
+        std::vector<int32_t> ra(ref.begin() + (size_t)t * topk, ref.begin() + (size_t)(t + 1) * topk);
+        std::vector<int32_t> rb(tiled.begin() + (size_t)t * topk, tiled.begin() + (size_t)(t + 1) * topk);
+        std::sort(ra.begin(), ra.end());
+        std::sort(rb.begin(), rb.end());
+        if (ra != rb) { ok = false; fprintf(stderr, "FAIL tiled topk row %d\n", t); break; }
+        for (int i = 0; i < topk; ++i) {
+            if (rb[(size_t)i] < -1 || rb[(size_t)i] >= t + 1) { ok = false; fprintf(stderr, "FAIL tiled idx row %d: %d\n", t, rb[(size_t)i]); break; }
+        }
+    }
+    cudaFree(d_iq); cudaFree(d_ik); cudaFree(d_iw); cudaFree(d_knw); cudaFree(d_knb);
+    cudaFree(d_iq_fp8); cudaFree(d_ik_cache); cudaFree(d_iw_sc); cudaFree(d_scores);
+    cudaFree(d_topk_ref); cudaFree(d_topk_tiled);
+    if (!ok) { ++g_fail; return; }
+    printf("[PASS] test_dsa_indexer_tiled_score_rows\n");
     ++g_pass;
 }
 
@@ -1708,10 +1770,10 @@ static void test_dsa_tree_indexer_masking() {
 
     ink::launch_nemochonk_indexer_score_topk(
         d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk_fast,
-        T, base_pos, nullptr, idx_heads, idx_dim, topk_fast, max_seq, 0, nullptr, nullptr, d_amask);
+        T, base_pos, nullptr, idx_heads, idx_dim, topk_fast, max_seq, 0, 0, nullptr, nullptr, d_amask);
     ink::launch_nemochonk_indexer_score_topk(
         d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk_long,
-        T, base_pos, nullptr, idx_heads, idx_dim, topk_long, max_seq, 0, nullptr, nullptr, d_amask);
+        T, base_pos, nullptr, idx_heads, idx_dim, topk_long, max_seq, 0, 0, nullptr, nullptr, d_amask);
     CHECK_CUDA(cudaDeviceSynchronize());
 
     std::vector<int32_t> got_fast(T * topk_fast), got_long(T * topk_long);
@@ -2257,14 +2319,14 @@ static void test_nemochonk_paged_kv_block_tables() {
     // Linear contiguous path.
     ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
     ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_lin_idx, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0);
-    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_lin_idx, d_scores, d_topk_lin, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_lin_idx, d_scores, d_topk_lin, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0, 0);
     ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_lin_kv, T, 0, nullptr, head_dim, 0.0f, 0);
     // Paged path through a permuted block table.
     ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
     ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_pg_idx, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0,
                                                      nullptr, nullptr, d_bt, n_blocks, n_blocks);
     ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_pg_idx, d_scores, d_topk_pg, T, 0, nullptr, idx_heads, idx_dim,
-                                             topk, max_seq, 0, nullptr, nullptr, nullptr, d_bt, n_blocks, n_blocks);
+                                             topk, max_seq, 0, 0, nullptr, nullptr, nullptr, d_bt, n_blocks, n_blocks);
     ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_pg_kv, T, 0, nullptr, head_dim, 0.0f, 0,
                                              nullptr, nullptr, d_bt, n_blocks, n_blocks);
     CHECK_CUDA(cudaDeviceSynchronize());
@@ -2369,9 +2431,9 @@ static void test_nemochonk_paged_kv_block_tables() {
     ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_pg_idx, T, 0, nullptr, 64, 1e-6f, 1e-10f, 0,
                                                      nullptr, nullptr, d_bt, n_blocks, n_blocks);
     ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_lin_idx, d_scores, d_topk_lin, T, 0, nullptr,
-                                             idx_heads, 64, topk, max_seq, 0);
+                                             idx_heads, 64, topk, max_seq, 0, 0);
     ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_pg_idx, d_scores, d_topk_pg, T, 0, nullptr,
-                                             idx_heads, 64, topk, max_seq, 0, nullptr, nullptr, nullptr, d_bt, n_blocks, n_blocks);
+                                             idx_heads, 64, topk, max_seq, 0, 0, nullptr, nullptr, nullptr, d_bt, n_blocks, n_blocks);
     CHECK_CUDA(cudaDeviceSynchronize());
     CHECK_CUDA(cudaMemcpy(h_topk_lin.data(), d_topk_lin, h_topk_lin.size() * 4, cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(h_topk_pg.data(), d_topk_pg, h_topk_pg.size() * 4, cudaMemcpyDeviceToHost));
@@ -2422,6 +2484,7 @@ int main() {
     test_mxfp4_moe_and_router();
     test_dsa_indexer_and_sparse_mqa();
     test_dsa_indexer_topk_exceeds_seq();
+    test_dsa_indexer_tiled_score_rows();
     test_mxfp8_online_linear();
     test_gdp_checkpoint_rollback();
     test_mxfp8_lm_head_f32_and_batch_gdp_dsa();
