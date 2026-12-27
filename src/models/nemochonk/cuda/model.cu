@@ -3932,9 +3932,14 @@ void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
     execute_save_boundary_snapshot_local(slot_id, snap_id);
 }
 
-void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return;
-    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return;
+bool NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return false;
+    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return false;
+    {
+        const auto& chk = snapshots[(size_t)snap_id];
+        if (chk.pos <= 0 || (chk.pos % kKvBlockSize) != 0) return false;
+        if (chk.pos / kKvBlockSize > (int)slots[(size_t)slot_id].block_table.size()) return false;
+    }
 
     auto& sl = slots[(size_t)slot_id];
     sl.verify_pending = false;
@@ -4027,11 +4032,15 @@ void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int sn
         df2_committed_end[(size_t)slot_id] = 0;
     }
     nc_cuda_check(cudaStreamSynchronize(stream), "pc_rest_sync");
+    return true;
 }
 
-void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return;
-    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return;
+bool NemoChonkModel::restore_boundary_snapshot_checked(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return false;
+    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return false;
+    const auto& sn = snapshots[(size_t)snap_id];
+    if (sn.pos <= 0 || (sn.pos % kKvBlockSize) != 0) return false;
+    if (sn.pos / kKvBlockSize > (int)slots[(size_t)slot_id].block_table.size()) return false;
     if (tp_size > 1 && tp_rank == 0) {
         DsTpStepCmd cmd{};
         cmd.op = DsTpOp::RestoreBoundarySnapshot;
@@ -4039,7 +4048,11 @@ void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
         cmd.T = snap_id;
         bcast_tp_cmd(cmd);
     }
-    execute_restore_boundary_snapshot_local(slot_id, snap_id);
+    return execute_restore_boundary_snapshot_local(slot_id, snap_id);
+}
+
+void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
+    (void)restore_boundary_snapshot_checked(slot_id, snap_id);
 }
 
 void NemoChonkModel::read_cold_experts_parallel(const std::vector<std::pair<off_t, uint8_t*>>& reqs) {

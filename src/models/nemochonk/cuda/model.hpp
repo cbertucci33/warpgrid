@@ -519,6 +519,7 @@ public:
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
     void save_boundary_snapshot(int slot_id, int snap_id) override;
     void restore_boundary_snapshot(int slot_id, int snap_id) override;
+    bool restore_boundary_snapshot_checked(int slot_id, int snap_id);
     int dspark_swa_window() const { return df2.loaded ? df2.swa_window : 0; }
     int dspark_kv_capacity() const { return df2.loaded ? df2.max_kv_cap : 0; }
     int max_dspark_slots() const override { return (df2.loaded || mtp.loaded || spec_ngram) ? max_slots : 0; }
@@ -742,7 +743,7 @@ private:
     void execute_reset_cache_local(int slot_id);
     void execute_set_slot_block_table_local(int slot_id, const int32_t* blocks, int num_blocks);
     void execute_save_boundary_snapshot_local(int slot_id, int snap_id);
-    void execute_restore_boundary_snapshot_local(int slot_id, int snap_id);
+    bool execute_restore_boundary_snapshot_local(int slot_id, int snap_id);
     int32_t execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     void execute_forward_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits, int slot_id);
 };

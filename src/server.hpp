@@ -661,7 +661,9 @@ class OpenAIServer : public HttpServerBase {
                 } else if (r->cached_tokens > 0) {
                     int32_t hsid = r->hit_snap_id;
                     bool restore_ok = true;
-                    if constexpr (std::is_same_v<decltype(model_.restore_boundary_snapshot(r->slot_id, hsid)), bool>) {
+                    if constexpr (requires { model_.restore_boundary_snapshot_checked(r->slot_id, hsid); }) {
+                        restore_ok = model_.restore_boundary_snapshot_checked(r->slot_id, hsid);
+                    } else if constexpr (std::is_same_v<decltype(model_.restore_boundary_snapshot(r->slot_id, hsid)), bool>) {
                         restore_ok = model_.restore_boundary_snapshot(r->slot_id, hsid);
                     } else {
                         model_.restore_boundary_snapshot(r->slot_id, hsid);
