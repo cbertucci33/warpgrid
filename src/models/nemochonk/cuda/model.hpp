@@ -253,6 +253,7 @@ struct NemoChonkSlotState {
     int saved_blocks = 0;
     __nv_bfloat16* d_vis_embeds = nullptr;
     int32_t* d_vis_pos = nullptr;
+    int vis_cap = 0;
     int vis_count = 0;
 };
 

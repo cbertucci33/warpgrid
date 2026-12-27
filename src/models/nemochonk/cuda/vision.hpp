@@ -67,6 +67,6 @@ void launch_nemochonk_vision_scatter(
     int T,
     int dim,
     int num_residuals,
-    cudaStream_t stream);
+    cudaStream_t stream, const int32_t* d_pos = nullptr);
 
 }
