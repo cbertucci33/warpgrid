@@ -236,8 +236,7 @@ uint8_t* NemoChonkVisionCuda::ensure_image_scratch(size_t nbytes) {
     return image_scratch;
 }
 
-bool NemoChonkVisionCuda::try_load(SafetensorsFile& st, const NemoChonkConfig& cfg, std::vector<uint8_t>& scratch,
-                                   bool take_ownership) {
+bool NemoChonkVisionCuda::try_load(SafetensorsFile& st, const NemoChonkConfig& cfg, std::vector<uint8_t>& scratch) {
     (void)scratch;
     if (!cfg.vision.enabled) { loaded = false; return false; }
     const auto& vc = cfg.vision;
@@ -257,17 +256,16 @@ bool NemoChonkVisionCuda::try_load(SafetensorsFile& st, const NemoChonkConfig& c
     rope_theta = vc.rope_theta;
     has_pre_mm_norm = vc.add_pre_mm_projector_layer_norm;
 
-    (void)take_ownership;
     auto ld = [&](const std::string& name) -> __nv_bfloat16* {
         const auto& m = st.info(name);
         void* p = nullptr;
         CHECK_CUDA_V(cudaMalloc(&p, m.nbytes));
+        allocs.push_back(p);
         if (m.nbytes > 0) {
             if (scratch.size() < m.nbytes) scratch.resize(m.nbytes);
             st.pread_slice(name, 0, scratch.data(), m.nbytes);
             CHECK_CUDA_V(cudaMemcpy(p, scratch.data(), m.nbytes, cudaMemcpyHostToDevice));
         }
-        allocs.push_back(p);
         return reinterpret_cast<__nv_bfloat16*>(p);
     };
 
