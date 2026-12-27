@@ -478,6 +478,10 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if (active.empty() && pending_.empty() && !pending_reap_.empty()) continue;
                 prune_cancelled_pending_locked(pending_);
+                // Do not start a second identical prefill on another slot while that prefix is
+                // still being prefilled: the request is skipped until the active prefill finishes
+                // and then admits as a prefix-cache hit on the published snapshot.
+                constexpr int kMinSharedActivePrefixTokens = 2048;
                 while (!pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
                     int first_free = -1;
                     for (int s = 0; s < max_slots; ++s) {
@@ -518,6 +522,16 @@ class OpenAIServer : public HttpServerBase {
                             hit = std::max(0, best_s_hit);
                         } else {
                             hit = prefix_cache.peek_prefix_hit(cview);
+                            bool deferred = false;
+                            for (const auto& ar : active) {
+                                if (ar->prefill_done) continue;
+                                int lcp = compute_lcp_aligned(cview, ar->cache_keys);
+                                if (lcp >= kMinSharedActivePrefixTokens && lcp > hit) {
+                                    deferred = true;
+                                    break;
+                                }
+                            }
+                            if (deferred) continue;
                         }
                         int rem = (int)pending_[i]->prompt_ids.size() - hit;
                         if (rem < best_rem) {
@@ -527,6 +541,7 @@ class OpenAIServer : public HttpServerBase {
                             best_slot = chosen_slot;
                         }
                     }
+                    if (best_rem == std::numeric_limits<int>::max()) break;
 
                     auto req = pending_[best_idx];
                     const auto& req_cview = req->cache_keys;
