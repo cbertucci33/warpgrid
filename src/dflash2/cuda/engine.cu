@@ -366,6 +366,7 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
     }
     swa_window = dflash2_server_swa_window(cfg);
     DF2_CHECK_CUDA(cudaStreamSynchronize(stream));
+    st.evict_pages();
     loaded = true;
 }
 
