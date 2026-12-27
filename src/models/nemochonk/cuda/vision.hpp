@@ -50,9 +50,11 @@ public:
     uint8_t* image_scratch = nullptr;
     size_t image_scratch_bytes = 0;
 
+    NemoChonkVisionCuda() = default;
     ~NemoChonkVisionCuda();
-    bool try_load(SafetensorsFile& st, const NemoChonkConfig& cfg, std::vector<uint8_t>& scratch,
-                  bool take_ownership = true);
+    NemoChonkVisionCuda(const NemoChonkVisionCuda&) = delete;
+    NemoChonkVisionCuda& operator=(const NemoChonkVisionCuda&) = delete;
+    bool try_load(SafetensorsFile& st, const NemoChonkConfig& cfg, std::vector<uint8_t>& scratch);
     uint8_t* ensure_image_scratch(size_t nbytes);
     void encode_image(
         const PreprocessedImage& img,
