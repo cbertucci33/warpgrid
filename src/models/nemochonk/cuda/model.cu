@@ -5192,12 +5192,12 @@ void NemoChonkModel::run_forward_chunk(
                 launch_nemochonk_indexer_k_norm_cache_write(
                     d_idx_k, bw.idx_k_norm_w, bw.idx_k_norm_b, idx_cache_base,
                     T, start_pos, d_pos_ptr, cfg.dsa.head_dim, cfg.dsa.norm_eps, 1e-10f, stream,
-                    nullptr, nullptr, slot_block_table_dev(slot_id), d_block_tables_stride);
+                    nullptr, nullptr, slot_block_table_dev(slot_id), d_block_tables_stride, num_kv_blocks);
                 launch_nemochonk_indexer_score_topk(
                     d_idx_q_fp8, d_idx_w_scaled, idx_cache_base,
                     d_idx_scores, d_topk_indices,
                     T, start_pos, d_pos_ptr, cfg.dsa.n_heads, cfg.dsa.head_dim, cfg.dsa.topk, max_seq_len, stream,
-                    nullptr, nullptr, d_tree_ancestor_mask_ptr, slot_block_table_dev(slot_id), d_block_tables_stride);
+                    nullptr, nullptr, d_tree_ancestor_mask_ptr, slot_block_table_dev(slot_id), d_block_tables_stride, num_kv_blocks);
             }
 
             linear_proj(T, d_norm, bw.wq, d_q);
@@ -5206,7 +5206,7 @@ void NemoChonkModel::run_forward_chunk(
 
             launch_nemochonk_kv_fp8_cache_write(
                 d_k, d_v, kv_cache_base, T, start_pos, d_pos_ptr, cfg.head_dim, 0.0f, stream,
-                nullptr, nullptr, slot_block_table_dev(slot_id), d_block_tables_stride);
+                nullptr, nullptr, slot_block_table_dev(slot_id), d_block_tables_stride, num_kv_blocks);
 
             float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
             size_t dense_mqa_elems = (size_t)T * (size_t)tp_plan.dsa_h_local * (size_t)T;
@@ -5245,7 +5245,7 @@ void NemoChonkModel::run_forward_chunk(
                     d_q, kv_cache_base, d_topk_indices, d_attn_out,
                     T, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
                     nullptr, nullptr, d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT,
-                    slot_block_table_dev(slot_id), d_block_tables_stride);
+                    slot_block_table_dev(slot_id), d_block_tables_stride, num_kv_blocks);
             }
 
             linear_proj(T, d_attn_out, bw.wo, d_mixer_out);
@@ -7106,14 +7106,14 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
                     paged_kv ? kv_pool_dsa_idx_k[(size_t)ix] : nullptr,
                     B, 0, d_batch_pos, cfg.dsa.head_dim, cfg.dsa.norm_eps, 1e-10f, stream,
                     paged_kv ? nullptr : d_dsa_idx_k_ptrs[(size_t)ix], d_batch_slots,
-                    paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0);
+                    paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0);
                 launch_nemochonk_indexer_score_topk(
                     d_idx_q_fp8, d_idx_w_scaled,
                     paged_kv ? kv_pool_dsa_idx_k[(size_t)ix] : nullptr,
                     d_idx_scores, d_topk_indices,
                     B, 0, d_batch_pos, cfg.dsa.n_heads, cfg.dsa.head_dim, cfg.dsa.topk, max_seq_len, stream,
                     paged_kv ? nullptr : d_dsa_idx_k_ptrs[(size_t)ix], d_batch_slots, nullptr,
-                    paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0);
+                    paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0);
             }
 
             linear_proj(B, d_norm, bw.wq, d_q);
@@ -7124,7 +7124,7 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
                 d_k, d_v, paged_kv ? kv_pool_dsa_kv[(size_t)d_idx] : nullptr,
                 B, 0, d_batch_pos, cfg.head_dim, 0.0f, stream,
                 paged_kv ? nullptr : d_dsa_kv_ptrs[(size_t)d_idx], d_batch_slots,
-                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0);
+                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0);
 
             float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
             launch_nemochonk_sparse_mqa_attn(
@@ -7132,7 +7132,7 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
                 B, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
                 paged_kv ? nullptr : d_dsa_kv_ptrs[(size_t)d_idx], d_batch_slots,
                 d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT,
-                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0);
+                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0);
 
             linear_proj(B, d_attn_out, bw.wo, d_mixer_out);
             allreduce_bf16(d_mixer_out, (size_t)B * (size_t)D);
@@ -7552,14 +7552,14 @@ void NemoChonkModel::run_batch_verify_ragged_step(int B, int total_rows, bool ne
                     paged_kv ? kv_pool_dsa_idx_k[(size_t)ix] : nullptr,
                     total_rows, 0, d_packed_row_pos, cfg.dsa.head_dim, cfg.dsa.norm_eps, 1e-10f, stream,
                     paged_kv ? nullptr : d_dsa_idx_k_ptrs[(size_t)ix], d_packed_row_slots,
-                    paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0);
+                    paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0);
                 launch_nemochonk_indexer_score_topk(
                     d_idx_q_fp8, d_idx_w_scaled,
                     paged_kv ? kv_pool_dsa_idx_k[(size_t)ix] : nullptr,
                     d_idx_scores, d_topk_indices,
                     total_rows, 0, d_packed_row_pos, cfg.dsa.n_heads, cfg.dsa.head_dim, cfg.dsa.topk, max_seq_len, stream,
                     paged_kv ? nullptr : d_dsa_idx_k_ptrs[(size_t)ix], d_packed_row_slots, nullptr,
-                    paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0);
+                    paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0);
             }
 
             linear_proj(total_rows, d_norm, bw.wq, d_q);
@@ -7570,7 +7570,7 @@ void NemoChonkModel::run_batch_verify_ragged_step(int B, int total_rows, bool ne
                 d_k, d_v, paged_kv ? kv_pool_dsa_kv[(size_t)d_idx] : nullptr,
                 total_rows, 0, d_packed_row_pos, cfg.head_dim, 0.0f, stream,
                 paged_kv ? nullptr : d_dsa_kv_ptrs[(size_t)d_idx], d_packed_row_slots,
-                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0);
+                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0);
 
             float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
             launch_nemochonk_sparse_mqa_attn(
@@ -7578,7 +7578,7 @@ void NemoChonkModel::run_batch_verify_ragged_step(int B, int total_rows, bool ne
                 total_rows, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
                 paged_kv ? nullptr : d_dsa_kv_ptrs[(size_t)d_idx], d_packed_row_slots,
                 d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT,
-                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0);
+                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0);
 
             linear_proj(total_rows, d_attn_out, bw.wo, d_mixer_out);
             allreduce_bf16(d_mixer_out, (size_t)total_rows * (size_t)D);

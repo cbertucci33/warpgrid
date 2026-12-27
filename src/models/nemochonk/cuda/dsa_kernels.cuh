@@ -47,7 +47,8 @@ void launch_nemochonk_indexer_k_norm_cache_write(
     uint8_t* const* k_cache_ptrs = nullptr,
     const int32_t* d_slots = nullptr,
     const int32_t* block_tables = nullptr,
-    int block_table_stride = 0);
+    int block_table_stride = 0,
+    int num_kv_blocks = 0);
 
 void launch_nemochonk_indexer_score_topk(
     const uint8_t* q_fp8,
@@ -67,7 +68,8 @@ void launch_nemochonk_indexer_score_topk(
     const int32_t* d_slots = nullptr,
     const uint32_t* d_tree_ancestor_mask = nullptr,
     const int32_t* block_tables = nullptr,
-    int block_table_stride = 0);
+    int block_table_stride = 0,
+    int num_kv_blocks = 0);
 
 void launch_nemochonk_kv_fp8_cache_write(
     const __nv_bfloat16* k,
@@ -82,7 +84,8 @@ void launch_nemochonk_kv_fp8_cache_write(
     uint8_t* const* kv_cache_ptrs = nullptr,
     const int32_t* d_slots = nullptr,
     const int32_t* block_tables = nullptr,
-    int block_table_stride = 0);
+    int block_table_stride = 0,
+    int num_kv_blocks = 0);
 
 void launch_nemochonk_sparse_mqa_attn(
     const __nv_bfloat16* q,
@@ -101,7 +104,8 @@ void launch_nemochonk_sparse_mqa_attn(
     float* d_splitk_ml = nullptr,
     int max_splitk_t = 0,
     const int32_t* block_tables = nullptr,
-    int block_table_stride = 0);
+    int block_table_stride = 0,
+    int num_kv_blocks = 0);
 
 void launch_nemochonk_causal_softmax_f32_to_bf16(
     const float* scores,
