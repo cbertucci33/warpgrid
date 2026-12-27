@@ -47,10 +47,13 @@ public:
     __nv_bfloat16* adapter_out_w = nullptr;  // [text_hidden, text_hidden]
     std::vector<NemoChonkVisionLayerWeights> layers;
     std::vector<void*> allocs;
+    uint8_t* image_scratch = nullptr;
+    size_t image_scratch_bytes = 0;
 
     ~NemoChonkVisionCuda();
     bool try_load(SafetensorsFile& st, const NemoChonkConfig& cfg, std::vector<uint8_t>& scratch,
                   bool take_ownership = true);
+    uint8_t* ensure_image_scratch(size_t nbytes);
     void encode_image(
         const PreprocessedImage& img,
         __nv_bfloat16* d_out_embeds,
