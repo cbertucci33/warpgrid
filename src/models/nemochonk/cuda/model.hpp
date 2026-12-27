@@ -334,7 +334,6 @@ public:
     std::vector<int> df2_committed_start;
     std::vector<int> df2_committed_end;
     std::vector<NemoChonkSlotState> slots;
-    SafetensorsFile model_st;
     NemoChonkVisionCuda vision;
     bool disable_vision = false;
     std::vector<uint8_t*> kv_pool_dsa_idx_k;

@@ -1633,7 +1633,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     }
 
     const bool use_st = (!rank_cache_r && !recv_from_peer);
-    SafetensorsFile& st = model_st;
+    SafetensorsFile st;
     if (use_st) {
         if (is_fitq2_model_dir(model_path)) {
             const char* env_nosig = std::getenv("WARPGRID_FITQ2_SKIP_SIG");
@@ -1678,6 +1678,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             throw std::runtime_error("nemochonk: vision tower load state differs across TP ranks");
         }
     }
+    if (use_st) st.evict_pages();
 
     const auto st_has = [&](const std::string& k) {
         return (is_fitq2_model && fitq2_manifest.tensors.count(k) > 0u) || st.has(k);
@@ -2459,6 +2460,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     }, tp_plan.e_start, tp_plan.e_count, tp_plan_r1.e_start, tp_plan_r1.e_count, cold_plan);
                 }
             }
+            if (use_st) st.evict_pages();
             continue;
         }
 
@@ -2628,6 +2630,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 }, tp_plan.e_start, tp_plan.e_count, tp_plan_r1.e_start, tp_plan_r1.e_count, blk_cold, blk_peer_owned, blk_rem_moe);
             }
         }
+        if (use_st) st.evict_pages();
     }
     has_skipped_peer_exl3_layers = (exl3_skipped_peer_blocks > 0);
     if (exl3_skipped_peer_blocks > 0) {
@@ -2638,6 +2641,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             static_cast<double>(exl3_skipped_peer_bytes) / (1024.0 * 1024.0 * 1024.0));
     }
 
+    if (use_st) st.evict_pages();
     uint8_t want_df2_k = 0;
     if (!dflash2_dir.empty()) {
         df2.use_cuda_graph = use_cuda_graph;
@@ -3317,6 +3321,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         d_fitq2_moe_w2_tilde = reinterpret_cast<float*>(gpu_alloc(moe_slots_f2 * (size_t)cfg.moe.expert_latent_dim * sizeof(float)));
     }
 
+    if (use_st) st.evict_pages();
+    mtp_st.evict_pages();
     {
         size_t pc_free_b = 0, pc_total_b = 0;
         cudaMemGetInfo(&pc_free_b, &pc_total_b);
@@ -3576,6 +3582,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         }
     }
 
+    if (use_st) st.evict_pages();
+    mtp_st.evict_pages();
     auto t1 = std::chrono::steady_clock::now();
     model_load_s = std::chrono::duration<double>(t1 - t0).count();
     size_t free_b = 0, total_b = 0;
