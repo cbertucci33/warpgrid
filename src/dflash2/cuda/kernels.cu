@@ -615,7 +615,7 @@ __global__ void block_attn_splitk_kernel(
                 const __nv_bfloat16* kp_ptr = (row >= 0) ? (k_cache + row + kv_h * head_dim) : nullptr;
                 const __nv_bfloat16* vp_ptr = (row >= 0) ? (v_cache + row + kv_h * head_dim) : nullptr;
                 const int off = wid * 128;
-                s_valid[wid] = (kp_ptr && vp_ptr) ? 1 : 0;
+                if (lane == 0) s_valid[wid] = (kp_ptr && vp_ptr) ? 1 : 0;
                 if (kp_ptr && vp_ptr) {
                     s_k[off + lane] = kp_ptr[lane];
                     s_k[off + lane + 32] = kp_ptr[lane + 32];
