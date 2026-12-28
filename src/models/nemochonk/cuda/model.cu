@@ -4123,9 +4123,14 @@ void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
     execute_save_boundary_snapshot_local(slot_id, snap_id);
 }
 
-void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return;
-    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return;
+bool NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return false;
+    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return false;
+    {
+        const auto& chk = snapshots[(size_t)snap_id];
+        if (chk.pos <= 0 || (chk.pos % kKvBlockSize) != 0) return false;
+        if (chk.pos / kKvBlockSize > (int)slots[(size_t)slot_id].block_table.size()) return false;
+    }
 
     auto& sl = slots[(size_t)slot_id];
     sl.verify_pending = false;
@@ -4233,11 +4238,15 @@ void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int sn
         df2_committed_end[(size_t)slot_id] = 0;
     }
     nc_cuda_check(cudaStreamSynchronize(stream), "pc_rest_sync");
+    return true;
 }
 
-void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return;
-    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return;
+bool NemoChonkModel::restore_boundary_snapshot_checked(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return false;
+    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return false;
+    const auto& sn = snapshots[(size_t)snap_id];
+    if (sn.pos <= 0 || (sn.pos % kKvBlockSize) != 0) return false;
+    if (sn.pos / kKvBlockSize > (int)slots[(size_t)slot_id].block_table.size()) return false;
     if (tp_size > 1 && tp_rank == 0) {
         DsTpStepCmd cmd{};
         cmd.op = DsTpOp::RestoreBoundarySnapshot;
@@ -4245,7 +4254,11 @@ void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
         cmd.T = snap_id;
         bcast_tp_cmd(cmd);
     }
-    execute_restore_boundary_snapshot_local(slot_id, snap_id);
+    return execute_restore_boundary_snapshot_local(slot_id, snap_id);
+}
+
+void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
+    (void)restore_boundary_snapshot_checked(slot_id, snap_id);
 }
 
 void NemoChonkModel::read_cold_experts_parallel(const std::vector<std::pair<off_t, uint8_t*>>& reqs) {
@@ -5719,7 +5732,8 @@ void NemoChonkModel::execute_draft_local(
     if (!mtp.loaded || n_prefix <= 0 || num_mtp <= 0) return;
     int total_steps = std::min((n_prefix - 1) + num_mtp, kMaxVerifyT - 1);
     auto& sl = slots[(size_t)slot_id];
-    if (use_cuda_graph && cold_plan.n_cold == 0 && anchor_pos <= kNcGraphCaptureMaxPos && n_prefix == 1 && total_steps >= 1 && total_steps < kMaxVerifyT) {
+    if (use_cuda_graph && cold_plan.n_cold == 0 && n_prefix == 1 && total_steps >= 1 && total_steps < kMaxVerifyT &&
+        (sl.mtp_draft_graph_captured[total_steps] || anchor_pos <= kNcGraphCaptureMaxPos)) {
         int32_t h_pos[kMaxVerifyT];
         for (int i = 0; i < total_steps; ++i) h_pos[i] = std::max(0, anchor_pos - 1 + i);
         nc_cuda_check(cudaMemcpyAsync(d_tok_ids, h_prefix, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "mtp_g_tok");
@@ -5809,7 +5823,8 @@ void NemoChonkModel::execute_draft_sampled_local(
     nc_cuda_check(cudaMemcpyAsync(d_mtp_pos, h_pos, (size_t)total_steps * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "mtps_pos");
     nc_cuda_check(cudaMemcpyAsync(d_mtp_sel_params, &sel_params, sizeof(DFlash2SelectParams), cudaMemcpyHostToDevice, stream), "mtps_sel");
 
-    if (use_cuda_graph && cold_plan.n_cold == 0 && anchor_pos <= kNcGraphCaptureMaxPos && total_steps >= 1 && total_steps < kMaxVerifyT) {
+    if (use_cuda_graph && cold_plan.n_cold == 0 && total_steps >= 1 && total_steps < kMaxVerifyT &&
+        (sl.mtp_sampled_draft_graph_captured[total_steps] || anchor_pos <= kNcGraphCaptureMaxPos)) {
         if (!sl.mtp_sampled_draft_graph_captured[total_steps]) {
             if (nc_capture_graph_or_eager(stream, &sl.mtp_sampled_draft_graphs[total_steps], &sl.mtp_sampled_draft_graph_execs[total_steps], [&]() {
                     for (int i = 0; i < total_steps; ++i) {
@@ -5924,7 +5939,8 @@ void NemoChonkModel::execute_draft_mtp_tree_local(
         }
     };
 
-    if (use_cuda_graph && cold_plan.n_cold == 0 && anchor_pos <= kNcGraphCaptureMaxPos) {
+    if (use_cuda_graph && cold_plan.n_cold == 0 &&
+        (sl.mtp_tree_draft_graph_captured[sz] || anchor_pos <= kNcGraphCaptureMaxPos)) {
         if (!sl.mtp_tree_draft_graph_captured[sz]) {
             if (nc_capture_graph_or_eager(stream, &sl.mtp_tree_draft_graphs[sz], &sl.mtp_tree_draft_graph_execs[sz], [&]() {
                     run_body(true);
@@ -6033,7 +6049,8 @@ void NemoChonkModel::execute_verify_local(
         ngram_drafters[(size_t)slot_id].observe(start_pos, h_tokens, Tv);
     }
     nc_cuda_check(cudaMemcpyAsync(d_tok_ids, h_tokens, (size_t)Tv * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "mtp_verify_toks");
-    if (use_cuda_graph && cold_plan.n_cold == 0 && start_pos <= kNcGraphCaptureMaxPos && Tv >= 2 && Tv <= kMaxVerifyT) {
+    if (use_cuda_graph && cold_plan.n_cold == 0 && Tv >= 2 && Tv <= kMaxVerifyT &&
+        (sl.verify_graph_captured[Tv] || start_pos <= kNcGraphCaptureMaxPos)) {
         int32_t pos_val = start_pos;
         nc_cuda_check(cudaMemcpyAsync(d_verify_pos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "ver_g_pos");
         if (!sl.verify_graph_captured[Tv]) {
@@ -6078,7 +6095,8 @@ void NemoChonkModel::execute_verify_logits_local(
         ngram_drafters[(size_t)slot_id].observe(start_pos, h_tokens, Tv);
     }
     nc_cuda_check(cudaMemcpyAsync(d_tok_ids, h_tokens, (size_t)Tv * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "mtp_vlogits_toks");
-    if (use_cuda_graph && cold_plan.n_cold == 0 && start_pos <= kNcGraphCaptureMaxPos && Tv >= 2 && Tv <= kMaxVerifyT) {
+    if (use_cuda_graph && cold_plan.n_cold == 0 && Tv >= 2 && Tv <= kMaxVerifyT &&
+        (sl.verify_logits_graph_captured[Tv] || start_pos <= kNcGraphCaptureMaxPos)) {
         int32_t pos_val = start_pos;
         nc_cuda_check(cudaMemcpyAsync(d_verify_pos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "vlg_g_pos");
         if (!sl.verify_logits_graph_captured[Tv]) {
@@ -6544,7 +6562,8 @@ void NemoChonkModel::execute_verify_tree_local(
     nc_cuda_check(cudaMemcpyAsync(d_tok_ids, h_tokens, (size_t)Tv * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_ver_toks");
     nc_cuda_check(cudaMemcpyAsync(d_tree_parent, h_parent, (size_t)Tv * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_ver_par");
     nc_cuda_check(cudaMemcpyAsync(d_tree_ancestor_mask, h_amask, (size_t)Tv * sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "tree_ver_amask");
-    if (use_cuda_graph && cold_plan.n_cold == 0 && start_pos <= kNcGraphCaptureMaxPos && Tv >= 2 && Tv <= kMaxVerifyT) {
+    if (use_cuda_graph && cold_plan.n_cold == 0 && Tv >= 2 && Tv <= kMaxVerifyT &&
+        (sl.tree_verify_graph_captured[Tv] || start_pos <= kNcGraphCaptureMaxPos)) {
         int32_t pos_val = start_pos;
         nc_cuda_check(cudaMemcpyAsync(d_verify_pos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_ver_g_pos");
         if (!sl.tree_verify_graph_captured[Tv]) {
@@ -6590,7 +6609,8 @@ void NemoChonkModel::execute_verify_tree_logits_local(
     nc_cuda_check(cudaMemcpyAsync(d_tok_ids, h_tokens, (size_t)Tv * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_vlg_toks");
     nc_cuda_check(cudaMemcpyAsync(d_tree_parent, h_parent, (size_t)Tv * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_vlg_par");
     nc_cuda_check(cudaMemcpyAsync(d_tree_ancestor_mask, h_amask, (size_t)Tv * sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "tree_vlg_amask");
-    if (use_cuda_graph && cold_plan.n_cold == 0 && start_pos <= kNcGraphCaptureMaxPos && Tv >= 2 && Tv <= kMaxVerifyT) {
+    if (use_cuda_graph && cold_plan.n_cold == 0 && Tv >= 2 && Tv <= kMaxVerifyT &&
+        (sl.tree_verify_logits_graph_captured[Tv] || start_pos <= kNcGraphCaptureMaxPos)) {
         int32_t pos_val = start_pos;
         nc_cuda_check(cudaMemcpyAsync(d_verify_pos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_vlg_g_pos");
         if (!sl.tree_verify_logits_graph_captured[Tv]) {
@@ -6955,7 +6975,8 @@ int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, in
         ngram_drafters[(size_t)slot_id].observe(start_pos, h_tokens, T);
     }
 
-    if (T == 1 && use_cuda_graph && (!mtp.loaded || supports_mtp_tap_ring()) && cold_plan.n_cold == 0 && start_pos <= kNcGraphCaptureMaxPos) {
+    if (T == 1 && use_cuda_graph && (!mtp.loaded || supports_mtp_tap_ring()) && cold_plan.n_cold == 0 &&
+        (sl.decode_graph_captured || start_pos <= kNcGraphCaptureMaxPos)) {
         if (supports_mtp_tap_ring() && sl.mtp_context_valid && sl.mtp_ring.needs_flush_before_push()) {
             flush_mtp_tap_ring(slot_id);
         }
@@ -7045,7 +7066,8 @@ void NemoChonkModel::execute_forward_logits_local(const int32_t* h_tokens, int T
     if (df2.loaded && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
         df2_precommitted_len[(size_t)slot_id] = 0;
     }
-    if (T == 1 && valid_slot && use_cuda_graph && (!mtp.loaded || supports_mtp_tap_ring()) && cold_plan.n_cold == 0 && start_pos <= kNcGraphCaptureMaxPos) {
+    if (T == 1 && valid_slot && use_cuda_graph && (!mtp.loaded || supports_mtp_tap_ring()) && cold_plan.n_cold == 0 &&
+        (slots[(size_t)slot_id].decode_logits_graph_captured || start_pos <= kNcGraphCaptureMaxPos)) {
         auto& sl = slots[(size_t)slot_id];
         if (supports_mtp_tap_ring() && sl.mtp_context_valid && sl.mtp_ring.needs_flush_before_push()) {
             flush_mtp_tap_ring(slot_id);
@@ -7426,7 +7448,7 @@ void NemoChonkModel::execute_batch_decode_greedy_local(
     int max_batch_pos = 0;
     for (int b = 0; b < B; ++b) max_batch_pos = std::max(max_batch_pos, h_positions[b]);
     if (B <= max_slots && nemochonk_batch_graph_eligible(B, max_slots, use_cuda_graph, cold_plan.n_cold > 0, false) &&
-        max_batch_pos <= kNcGraphCaptureMaxPos) {
+        (batch_graph_captured[(size_t)B] || max_batch_pos <= kNcGraphCaptureMaxPos)) {
         if (!batch_graph_captured[(size_t)B]) {
             if (nc_capture_graph_or_eager(stream, &batch_graphs[(size_t)B], &batch_graph_execs[(size_t)B], [&]() {
                     run_batch_decode_step(B, false);

@@ -681,7 +681,8 @@ void DFlash2CudaEngine::draft_tokens_batch(
             }
         };
 
-        if (use_cuda_graph && anchor_pos <= kDf2GraphCaptureMaxPos && slot_id >= 0 && slot_id < (int)draft_graphs.size() && B >= 2 && B <= max_graph_block) {
+        if (use_cuda_graph && slot_id >= 0 && slot_id < (int)draft_graphs.size() && B >= 2 && B <= max_graph_block &&
+            (anchor_pos <= kDf2GraphCaptureMaxPos || draft_graphs[(size_t)slot_id][B])) {
             if (!draft_graphs[(size_t)slot_id][B]) {
                 if (df2_capture_graph_or_eager(stream, &draft_graphs[(size_t)slot_id][B], [&]() { run_draft_gpu(); })) {
                 } else {
@@ -750,8 +751,9 @@ int DFlash2CudaEngine::draft_tree(
     };
 
     const int graph_key = (B - 1) * kMaxDf2TreeNodes + (T_cap - 1);
-    if (use_cuda_graph && anchor_pos <= kDf2GraphCaptureMaxPos && slot_id >= 0 && slot_id < (int)draft_tree_graphs.size() &&
-        B >= 2 && B <= max_graph_block && graph_key >= 0 && graph_key < 256) {
+    if (use_cuda_graph && slot_id >= 0 && slot_id < (int)draft_tree_graphs.size() &&
+        B >= 2 && B <= max_graph_block && graph_key >= 0 && graph_key < 256 &&
+        (anchor_pos <= kDf2GraphCaptureMaxPos || draft_tree_graphs[(size_t)slot_id][(size_t)graph_key])) {
         if (!draft_tree_graphs[(size_t)slot_id][(size_t)graph_key]) {
             if (df2_capture_graph_or_eager(stream, &draft_tree_graphs[(size_t)slot_id][(size_t)graph_key], [&]() { run_tree_gpu(); })) {
             } else {
