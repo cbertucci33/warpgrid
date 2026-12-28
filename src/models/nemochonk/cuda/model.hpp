@@ -707,9 +707,10 @@ public:
         }
         // Descending order so slot 0's aux-tap rows (written at row 0 by every per-slot verify)
         // are preserved until last; each slot b>0 copies them to rows [b*L, (b+1)*L).
+        const int Tv = std::min(L, verify_cp_width > 0 ? verify_cp_width : 1);
         for (int b = B - 1; b >= 0; --b) {
-            forward_verify_greedy_slot(h_tokens + b * L, L, h_positions[b], h_out_tokens + b * L, h_slots[b]);
-            preserve_verify_aux_rows(b, L);
+            forward_verify_greedy_slot(h_tokens + b * L, Tv, h_positions[b], h_out_tokens + b * L, h_slots[b]);
+            preserve_verify_aux_rows(b, Tv);
         }
     }
     void forward_batch_verify_ragged_greedy(
@@ -742,7 +743,7 @@ public:
                 min_ps ? min_ps[b] : 0.0f,
                 dry_trackers ? dry_trackers[b] : nullptr,
                 h_slots[b]);
-            preserve_verify_aux_rows(b, L);
+            preserve_verify_aux_rows(b, std::min(L, verify_cp_width > 0 ? verify_cp_width : 1));
         }
     }
     void preserve_verify_aux_rows(int b, int L);
