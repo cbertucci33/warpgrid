@@ -1449,12 +1449,14 @@ inline NemoChonkCudaPrefixCachePlan nemochonk_plan_cuda_prefix_cache(
         reserve_target = std::max(reserve_target, kUmaMinReserve);
     }
     {
+        // The bigger headroom must never cost the required max_slots x max_seq_len pool plus a
+        // snapshot: fall back to the old small reserve when the budget would not cover it.
+        // On unified memory the 12 GiB reserve is the only thing keeping the host from
+        // collapsing under lazy page faults, so never give it back to make a pool fit.
         const size_t need = desired_blocks_pre * out.bytes_per_kv_block + out.one_snap_bytes;
         const size_t usable_if_kept = (free_vram_bytes > reserve_target) ? (free_vram_bytes - reserve_target) : 0u;
-        if ((usable_if_kept * 3u) / 4u < need) {
-            reserve_target = unified_memory
-                ? kUmaMinReserve
-                : std::min<size_t>((size_t)(2ull * kGiB), free_vram_bytes / 3u);
+        if (!unified_memory && (usable_if_kept * 3u) / 4u < need) {
+            reserve_target = std::min<size_t>((size_t)(2ull * kGiB), free_vram_bytes / 3u);
         }
     }
     out.reserve_bytes = reserve_target;

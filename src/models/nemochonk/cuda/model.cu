@@ -3146,7 +3146,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             vsl.d_vis_embeds = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)kInitialVisCap * (size_t)cfg.dim * sizeof(__nv_bfloat16)));
             vsl.d_vis_pos = reinterpret_cast<int32_t*>(gpu_alloc((size_t)kInitialVisCap * sizeof(int32_t)));
             vsl.vis_cap = kInitialVisCap;
+            nc_cuda_check(cudaMemsetAsync(vsl.d_vis_embeds, 0,
+                (size_t)kInitialVisCap * (size_t)cfg.dim * sizeof(__nv_bfloat16), stream), "vis_embeds_touch");
+            nc_cuda_check(cudaMemsetAsync(vsl.d_vis_pos, 0,
+                (size_t)kInitialVisCap * sizeof(int32_t), stream), "vis_pos_touch");
         }
+        nc_cuda_check(cudaStreamSynchronize(stream), "vision_buffers_touch_sync");
     }
     // MTP KV stays in private per-slot linear buffers (positions are shifted by one relative to
     // the target cache). Allocate them before the prefix-pool memory plan so the planner sees
@@ -3223,6 +3228,11 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         idx_scores_alloc_bytes = (size_t)idx_score_rows * row_bytes;
     }
     d_idx_scores = reinterpret_cast<float*>(gpu_alloc(idx_scores_alloc_bytes));
+    // Touch the full score scratch at load: on unified-memory hosts cudaMalloc does not back
+    // physical pages until first access, so a later verify/prefill fault could hit 0 free RAM
+    // and livelock the box. Fail cleanly here while load-time memory is still available.
+    nc_cuda_check(cudaMemsetAsync(d_idx_scores, 0, idx_scores_alloc_bytes, stream), "idx_scores_touch");
+    nc_cuda_check(cudaStreamSynchronize(stream), "idx_scores_touch_sync");
     d_topk_indices = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * (size_t)max_idx_topk * sizeof(int32_t)));
     if (cfg.head_dim == 256 && (tp_plan.dsa_h_local & 7) == 0 && tp_plan.dsa_h_local > 0) {
         d_dsa_splitk_out = reinterpret_cast<float*>(gpu_alloc(
@@ -3488,6 +3498,13 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     " to " + std::to_string(pc_plan.num_snapshots) +
                     "; raise WARPGRID_NC_PREFIX_GB or lower WARPGRID_NC_SNAPSHOTS");
             }
+            if (nc_unified_mem && prefix_cache_enabled && env_snaps != 0 &&
+                (pc_plan.num_snapshots <= 0 || pc_plan.num_kv_blocks <= 0)) {
+                throw std::runtime_error(
+                    "NemoChonk unified-memory host: prefix pool does not fit with the 12 GiB safety reserve; "
+                    "refusing to fall back to legacy full-length KV caches (reduce --max-slots/--max-seq-len, "
+                    "set --no-vision, or adjust WARPGRID_NC_SNAPSHOTS)");
+            }
         }
         if (pc_plan.num_snapshots > 0 && pc_plan.num_kv_blocks > 0) {
             num_kv_blocks = pc_plan.num_kv_blocks;
@@ -3519,6 +3536,30 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                         gpu_alloc((size_t)num_kv_blocks * blk_df2_bytes));
                 }
             }
+            // Back all pool pages now (unified-memory overcommit must fail at startup, not mid-serve).
+            for (uint8_t* p : kv_pool_dsa_idx_k) {
+                if (p) nc_cuda_check(cudaMemsetAsync(p, 0, (size_t)num_kv_blocks * blk_idx_bytes, stream), "kv_pool_idx_touch");
+            }
+            for (uint8_t* p : kv_pool_dsa_kv) {
+                if (p) nc_cuda_check(cudaMemsetAsync(p, 0, (size_t)num_kv_blocks * blk_kv_bytes, stream), "kv_pool_kv_touch");
+            }
+            if (mtp.loaded) {
+                nc_cuda_check(cudaMemsetAsync(kv_pool_mtp_idx_k, 0, (size_t)num_kv_blocks * blk_idx_bytes, stream), "kv_pool_mtp_idx_touch");
+                nc_cuda_check(cudaMemsetAsync(kv_pool_mtp_kv, 0, (size_t)num_kv_blocks * blk_kv_bytes, stream), "kv_pool_mtp_kv_touch");
+            }
+            if (df2.loaded) {
+                const size_t df2_kv_dim = (size_t)df2.engine.tp_plan.kv_dim_local;
+                const size_t blk_df2_bytes = (size_t)kKvBlockSize * df2_kv_dim * sizeof(__nv_bfloat16);
+                for (int l = 0; l < df2.cfg.num_layers; ++l) {
+                    if (kv_pool_df2_k[(size_t)l]) {
+                        nc_cuda_check(cudaMemsetAsync(kv_pool_df2_k[(size_t)l], 0, (size_t)num_kv_blocks * blk_df2_bytes, stream), "kv_pool_df2_k_touch");
+                    }
+                    if (kv_pool_df2_v[(size_t)l]) {
+                        nc_cuda_check(cudaMemsetAsync(kv_pool_df2_v[(size_t)l], 0, (size_t)num_kv_blocks * blk_df2_bytes, stream), "kv_pool_df2_v_touch");
+                    }
+                }
+            }
+            nc_cuda_check(cudaStreamSynchronize(stream), "kv_pool_touch_sync");
             const size_t q_snap_b = (size_t)q_dim_loc * (size_t)conv_state_len * sizeof(__nv_bfloat16);
             const size_t k_snap_b = (size_t)k_dim_loc * (size_t)conv_state_len * sizeof(__nv_bfloat16);
             const size_t v_snap_b = (size_t)v_dim_loc * (size_t)conv_state_len * sizeof(__nv_bfloat16);
@@ -3538,9 +3579,14 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     sn.gdp_k_conv[(size_t)g] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(k_snap_b));
                     sn.gdp_v_conv[(size_t)g] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(v_snap_b));
                     sn.gdp_ssm[(size_t)g] = reinterpret_cast<float*>(gpu_alloc(ssm_snap_b));
+                    nc_cuda_check(cudaMemsetAsync(sn.gdp_q_conv[(size_t)g], 0, q_snap_b, stream), "snap_q_touch");
+                    nc_cuda_check(cudaMemsetAsync(sn.gdp_k_conv[(size_t)g], 0, k_snap_b, stream), "snap_k_touch");
+                    nc_cuda_check(cudaMemsetAsync(sn.gdp_v_conv[(size_t)g], 0, v_snap_b, stream), "snap_v_touch");
+                    nc_cuda_check(cudaMemsetAsync(sn.gdp_ssm[(size_t)g], 0, ssm_snap_b, stream), "snap_ssm_touch");
                 }
                 if (mtp.loaded) {
                     sn.mtp_last_hidden = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)D * sizeof(__nv_bfloat16)));
+                    nc_cuda_check(cudaMemsetAsync(sn.mtp_last_hidden, 0, (size_t)D * sizeof(__nv_bfloat16), stream), "snap_mtp_touch");
                 }
                 if (df2.loaded) {
                     const size_t df2_kv_dim = (size_t)df2.engine.tp_plan.kv_dim_local;
@@ -3552,9 +3598,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                                              df2_kv_dim * sizeof(__nv_bfloat16);
                         sn.df2_k_cache[(size_t)l] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(bytes));
                         sn.df2_v_cache[(size_t)l] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(bytes));
+                        nc_cuda_check(cudaMemsetAsync(sn.df2_k_cache[(size_t)l], 0, bytes, stream), "snap_df2_k_touch");
+                        nc_cuda_check(cudaMemsetAsync(sn.df2_v_cache[(size_t)l], 0, bytes, stream), "snap_df2_v_touch");
                     }
                 }
             }
+            nc_cuda_check(cudaStreamSynchronize(stream), "snapshots_touch_sync");
             if (tp_rank == 0) {
                 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
                 fprintf(stderr, "[nemochonk] RadixPrefixCache enabled: %d KV blocks (%.2f GiB) + %d boundary snapshots (%.2f GiB, df2=%d, tp=%d)\n",
@@ -3603,13 +3652,18 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             for (int ix = 0; ix < cfg.num_dsa_indexers; ++ix) {
                 sl.dsa_idx_k_cache[(size_t)ix] = reinterpret_cast<uint8_t*>(
                     gpu_alloc((size_t)max_seq_len * kNemoChonkIndexerRowBytes));
+                nc_cuda_check(cudaMemsetAsync(sl.dsa_idx_k_cache[(size_t)ix], 0,
+                    (size_t)max_seq_len * kNemoChonkIndexerRowBytes, stream), "legacy_idx_touch");
             }
             sl.dsa_kv_cache.resize((size_t)cfg.num_dsa_blocks, nullptr);
             for (int d = 0; d < cfg.num_dsa_blocks; ++d) {
                 sl.dsa_kv_cache[(size_t)d] = reinterpret_cast<uint8_t*>(
                     gpu_alloc((size_t)max_seq_len * kNemoChonkKvRowBytes));
+                nc_cuda_check(cudaMemsetAsync(sl.dsa_kv_cache[(size_t)d], 0,
+                    (size_t)max_seq_len * kNemoChonkKvRowBytes, stream), "legacy_kv_touch");
             }
         }
+        nc_cuda_check(cudaStreamSynchronize(stream), "legacy_kv_touch_sync");
         d_dsa_idx_k_ptrs.resize((size_t)cfg.num_dsa_indexers, nullptr);
         for (int ix = 0; ix < cfg.num_dsa_indexers; ++ix) {
             std::vector<uint8_t*> hp((size_t)max_slots);
