@@ -1586,11 +1586,37 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         st.open(model_path);
     }
 
-    if (use_st && !disable_vision && cfg.vision.enabled) {
+    if (!disable_vision && cfg.vision.enabled) {
         std::vector<uint8_t> vis_scratch;
-        vision.try_load(st, cfg, vis_scratch);
+        if (use_st) {
+            vision.try_load(st, cfg, vis_scratch);
+        } else {
+            // TP workers using a rank cache or peer-streamed weights still need the replicated
+            // vision tower (image encoding runs on every rank): open the model files read-only
+            // for vision weights instead of skipping the load.
+            SafetensorsFile vst;
+            bool opened = false;
+            try {
+                vst.open(model_path);
+                opened = true;
+            } catch (...) {
+                opened = false;
+            }
+            if (opened) vision.try_load(vst, cfg, vis_scratch);
+        }
     } else if (disable_vision && cfg.vision.enabled && tp_rank == 0) {
         fprintf(stderr, "[nemochonk] Vision encoder skipped (--no-vision)\n");
+    }
+    if (tp_size > 1) {
+        int32_t vflag = vision.loaded ? 1 : 0;
+        if (tp_rank == 0) {
+            tp_comm.ctrl.broadcast_bytes(&vflag, sizeof(vflag));
+        } else {
+            tp_comm.ctrl.recv_bytes(&vflag, sizeof(vflag));
+        }
+        if ((vflag != 0) != vision.loaded) {
+            throw std::runtime_error("nemochonk: vision tower load state differs across TP ranks");
+        }
     }
 
     const auto st_has = [&](const std::string& k) {
@@ -4954,7 +4980,10 @@ void NemoChonkModel::run_forward_chunk(
     const int v_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim;
 
     launch_nemochonk_embed_broadcast(d_tok_ids, d_tok_embeddings, d_streams, T, D, R, stream);
-    if (sl.vis_count > 0 && sl.d_vis_embeds && sl.d_vis_pos) {
+    // Vision embeddings only live in prefill (d_pos_ptr == nullptr). Decode/verify graphs replay
+    // with a device position pointer; skipping scatter there keeps a captured graph from replaying
+    // stale vision pointers after clear_slot_vision resets the host-side count to zero.
+    if (sl.vis_count > 0 && sl.d_vis_embeds && sl.d_vis_pos && d_pos_ptr == nullptr) {
         launch_nemochonk_vision_scatter(
             d_streams, sl.d_vis_embeds, sl.d_vis_pos, sl.vis_count,
             start_pos, T, D, R, stream, d_pos_ptr);

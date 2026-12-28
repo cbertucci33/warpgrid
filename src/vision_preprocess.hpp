@@ -1458,7 +1458,7 @@ inline bool decode_and_preprocess_nemochonk_image(
             float* dst = out.patches_f32.data() + (static_cast<size_t>(py) * wp + px) * feat;
             for (int c = 0; c < 3; ++c) {
                 for (int dy = 0; dy < patch; ++dy) {
-                    const float* row = resized.data() + ((((size_t)(py * patch + dy) * out_w + px * patch) * 3) + c);
+                    const float* row = resized.data() + (((((size_t)py * patch + (size_t)dy) * out_w + (size_t)px * patch) * 3) + c);
                     float* drow = dst + (c * patch + dy) * patch;
                     for (int dx = 0; dx < patch; ++dx) {
                         drow[dx] = (row[dx * 3] / 255.0f - kMean[c]) / kStd[c];
