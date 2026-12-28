@@ -6473,6 +6473,7 @@ void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int k, int
 
 void NemoChonkModel::preserve_verify_aux_rows(int b, int L) {
     if (!df2.loaded || !d_aux_taps || b <= 0 || L <= 0) return;
+    if (df2_aux_stride <= 0 || (size_t)(b + 1) * (size_t)L > (size_t)df2_aux_stride) return;
     const int n_taps = (int)df2.cfg.target_layer_ids.size();
     const size_t row_elems = (size_t)cfg.dim;
     for (int tap = 0; tap < n_taps; ++tap) {

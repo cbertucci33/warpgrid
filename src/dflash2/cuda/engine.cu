@@ -292,7 +292,7 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
         const bool is_swa = cfg.layer_window(l) > 0;
         const int cap = (opts.override_kv_cap > 0)
             ? opts.override_kv_cap
-            : dflash2_kv_cap(is_swa, cfg.sliding_window, opts.max_seq_len);
+            : dflash2_kv_cap(is_swa, cfg.sliding_window, opts.max_seq_len, opts.defer_full_attention_caches);
         layer_kv_cap[(size_t)l] = cap;
         max_kv_cap = std::max(max_kv_cap, cap);
         if (!is_swa && opts.defer_full_attention_caches) {

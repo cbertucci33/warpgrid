@@ -242,15 +242,17 @@ inline int dflash2_tp_hot_vocab_size(int target_vocab_size, int vocab_local, int
     return requested_hot_vocab;
 }
 
-inline int dflash2_kv_cap(bool is_sliding, int sliding_window, int max_seq_len) {
+inline int dflash2_kv_cap(bool is_sliding, int sliding_window, int max_seq_len,
+                           bool allow_full_context = false) {
     const int seq_cap = std::max(1, max_seq_len);
     if (is_sliding && sliding_window > 0) {
         return std::min(seq_cap, sliding_window + 8192);
     }
-    // A full-attention drafter layer must be able to cover the configured
-    // context. Capping it at 64K silently truncated long-context drafting
-    // while the server still advertised the full context window.
-    return seq_cap;
+    // Only engines whose full-attention drafter KV is paged/deferred (the NemoChonk
+    // CUDA prefix-pool path) can size it to the configured context. Backends that
+    // still allocate a per-slot contiguous cache keep the 64K cap so a large
+    // --max-seq-len default cannot turn into a multi-GiB OOM.
+    return allow_full_context ? seq_cap : std::min(seq_cap, 65536);
 }
 
 inline int dflash2_server_swa_window(const DFlash2Config& cfg) {
