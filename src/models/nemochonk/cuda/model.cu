@@ -1601,7 +1601,10 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             } catch (...) {
                 opened = false;
             }
-            if (opened) vision.try_load(vst, cfg, vis_scratch);
+            if (opened) {
+                vision.try_load(vst, cfg, vis_scratch);
+                vst.evict_pages();
+            }
         }
     } else if (disable_vision && cfg.vision.enabled && tp_rank == 0) {
         fprintf(stderr, "[nemochonk] Vision encoder skipped (--no-vision)\n");

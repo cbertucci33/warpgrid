@@ -274,7 +274,8 @@ bool NemoChonkVisionCuda::try_load(SafetensorsFile& st, const NemoChonkConfig& c
         head_dim <= 0 || head_dim > 1024 || (head_dim % 4) != 0 ||
         num_heads * head_dim != hidden_size || inter_size <= 0 || inter_size > 262144 ||
         patch_size < 1 || patch_size > 128 || merge_size < 1 || merge_size > 8 ||
-        in_channels != 3) {
+        in_channels != 3 ||
+        text_hidden > hidden_size * merge_size * merge_size) {
         throw std::runtime_error("NemoChonk vision: unsupported vision config dimensions");
     }
     auto ld = [&](const std::string& name) -> __nv_bfloat16* {
