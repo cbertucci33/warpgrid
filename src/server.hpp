@@ -508,7 +508,7 @@ class OpenAIServer : public HttpServerBase {
                                     max_slots, max_wu_t, wu_b, std::min(max_slots, 8), wu_ms);
                         } else {
                             for (int ws = 0; ws < max_slots; ++ws) {
-                                if (!slot_blocks[ws].empty()) release_slot(ws);
+                                if (!slot_blocks[ws].empty()) release_slot(ws, false);
                             }
                         }
                     }
@@ -516,7 +516,7 @@ class OpenAIServer : public HttpServerBase {
                     fprintf(stderr, "[server] startup warmup skipped: %s\n", e.what());
                     for (int ws = 0; ws < max_slots; ++ws) {
                         try {
-                            if (!slot_blocks[ws].empty()) release_slot(ws);
+                            if (!slot_blocks[ws].empty()) release_slot(ws, false);
                         } catch (...) {}
                     }
                 }

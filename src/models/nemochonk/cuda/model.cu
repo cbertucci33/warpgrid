@@ -6669,7 +6669,9 @@ void NemoChonkModel::execute_tree_commit_local(const int32_t* path_nodes, int em
             throw std::runtime_error("NemoChonk tree_compact block table is too short for position");
         }
         const int32_t phys = sl.block_table[blk];
-        if (phys < 0) throw std::runtime_error("NemoChonk tree_compact block table has an unassigned block");
+        if (phys < 0 || phys >= num_kv_blocks) {
+            throw std::runtime_error("NemoChonk tree_compact block table has an invalid block");
+        }
         return base + ((size_t)phys * kKvBlockSize + pos % kKvBlockSize) * row_bytes;
     };
     for (int k = 1; k < emitted; ++k) {

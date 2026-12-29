@@ -62,8 +62,9 @@ __device__ __forceinline__ const int32_t* nc_block_table_for(
 __device__ __forceinline__ uint8_t* nc_cache_row(
     uint8_t* base, const int32_t* block_table, int pos, int row_bytes,
     int block_table_stride, int num_kv_blocks) {
+    if (pos < 0) return nullptr;
     if (!block_table) return base + (int64_t)pos * row_bytes;
-    if (pos < 0 || (pos >> 6) >= block_table_stride) return nullptr;
+    if ((pos >> 6) >= block_table_stride) return nullptr;
     const int32_t phys = block_table[pos >> 6];
     if (phys < 0 || phys >= num_kv_blocks) return nullptr;
     return base + ((int64_t)phys * kNemoChonkKvBlockSize + (pos & 63)) * row_bytes;
@@ -72,8 +73,9 @@ __device__ __forceinline__ uint8_t* nc_cache_row(
 __device__ __forceinline__ const uint8_t* nc_cache_row(
     const uint8_t* base, const int32_t* block_table, int pos, int row_bytes,
     int block_table_stride, int num_kv_blocks) {
+    if (pos < 0) return nullptr;
     if (!block_table) return base + (int64_t)pos * row_bytes;
-    if (pos < 0 || (pos >> 6) >= block_table_stride) return nullptr;
+    if ((pos >> 6) >= block_table_stride) return nullptr;
     const int32_t phys = block_table[pos >> 6];
     if (phys < 0 || phys >= num_kv_blocks) return nullptr;
     return base + ((int64_t)phys * kNemoChonkKvBlockSize + (pos & 63)) * row_bytes;
@@ -83,8 +85,9 @@ __device__ __forceinline__ const uint8_t* nc_cache_row(
 // trap inside a captured graph replay.
 __device__ __forceinline__ bool nc_pos_valid(
     const int32_t* block_table, int pos, int block_table_stride, int num_kv_blocks) {
-    if (!block_table) return pos >= 0;
-    if (pos < 0 || (pos >> 6) >= block_table_stride) return false;
+    if (pos < 0) return false;
+    if (!block_table) return true;
+    if ((pos >> 6) >= block_table_stride) return false;
     const int32_t phys = block_table[pos >> 6];
     return phys >= 0 && phys < num_kv_blocks;
 }
