@@ -340,7 +340,8 @@ __global__ void store_ring_kv_kernel(
     if (idx >= T * kv_dim) return;
     const int t = idx / kv_dim;
     const int d = idx % kv_dim;
-    const int pos = (start_pos + t) % cap;
+    if (cap <= 0) return;
+    const int pos = (((start_pos + t) % cap) + cap) % cap;
     k_cache[(size_t)pos * (size_t)kv_dim + (size_t)d] = k_in[idx];
     v_cache[(size_t)pos * (size_t)kv_dim + (size_t)d] = v_in[idx];
 }

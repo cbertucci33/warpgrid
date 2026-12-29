@@ -7619,6 +7619,7 @@ void NemoChonkModel::forward_batch_decode_greedy(
     int B,
     int32_t* h_out_tokens) {
     if (B <= 0) return;
+    if (B > max_slots) throw std::runtime_error("forward_batch_decode_greedy: B exceeds max_slots");
     if (B == 1) {
         h_out_tokens[0] = forward_and_greedy(h_tokens, 1, h_positions[0], h_slots[0]);
         return;
@@ -7645,6 +7646,7 @@ void NemoChonkModel::forward_batch_decode_logits(
     int B,
     std::vector<float>& h_logits_flat) {
     if (B <= 0) return;
+    if (B > max_slots) throw std::runtime_error("forward_batch_decode_logits: B exceeds max_slots");
     if (B == 1) {
         forward_logits(h_tokens, 1, h_positions[0], h_logits_flat, h_slots[0]);
         return;
@@ -7678,6 +7680,7 @@ void NemoChonkModel::forward_batch_decode_sampled(
     const float* min_ps,
     const DryRepetitionTracker* const* dry_trackers) {
     if (B <= 0) return;
+    if (B > max_slots) throw std::runtime_error("forward_batch_decode_sampled: B exceeds max_slots");
     bool all_greedy = true;
     for (int b = 0; b < B; ++b) {
         float t = temps ? temps[b] : 0.0f;
