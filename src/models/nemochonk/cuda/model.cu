@@ -3756,26 +3756,17 @@ void NemoChonkModel::prepare_slot_vision_local(
     for (int32_t p = 0; p < (int32_t)prompt_ids.size(); ++p) {
         if (prompt_ids[(size_t)p] == image_token_id) pos_list.push_back(p);
     }
-    int total_vis = 0;
-    for (const auto& img : images) total_vis += img.num_tokens();
-    if ((int)pos_list.size() != total_vis) {
+    long long total_vis = 0;
+    for (const auto& img : images) total_vis += (long long)img.num_tokens();
+    if ((long long)pos_list.size() != total_vis) {
         throw std::runtime_error("prepare_slot_vision: image token count mismatch");
     }
     if (total_vis <= 0) return;
-    const int D = cfg.dim;
-    if (total_vis > sl.vis_cap) {
-        nc_cuda_check(cudaStreamSynchronize(stream), "vis_grow_sync");
-        invalidate_slot_graphs_local(slot_id);
-        if (sl.d_vis_embeds) cudaFree(sl.d_vis_embeds);
-        if (sl.d_vis_pos) cudaFree(sl.d_vis_pos);
-        sl.d_vis_embeds = nullptr;
-        sl.d_vis_pos = nullptr;
-        sl.vis_cap = 0;
-        const int grow_cap = std::max(total_vis, 8192);
-        nc_cuda_check(cudaMalloc(&sl.d_vis_embeds, (size_t)grow_cap * D * sizeof(__nv_bfloat16)), "vis_embeds_alloc");
-        nc_cuda_check(cudaMalloc(&sl.d_vis_pos, (size_t)grow_cap * sizeof(int32_t)), "vis_pos_alloc");
-        sl.vis_cap = grow_cap;
+    if (!sl.d_vis_embeds || !sl.d_vis_pos || total_vis > (long long)sl.vis_cap) {
+        throw std::runtime_error("prepare_slot_vision: request needs " + std::to_string(total_vis) +
+                                 " vision tokens but slot buffer holds " + std::to_string(sl.vis_cap));
     }
+    const int D = cfg.dim;
     nc_cuda_check(cudaMemcpyAsync(sl.d_vis_pos, pos_list.data(), (size_t)total_vis * sizeof(int32_t),
                                   cudaMemcpyHostToDevice, stream), "vis_pos_copy");
     int offset = 0;
@@ -3783,7 +3774,7 @@ void NemoChonkModel::prepare_slot_vision_local(
         vision.encode_image(img, sl.d_vis_embeds + (int64_t)offset * D, cublas, stream);
         offset += img.num_tokens();
     }
-    sl.vis_count = total_vis;
+    sl.vis_count = (int)total_vis;
 }
 
 void NemoChonkModel::prepare_slot_vision(
@@ -3798,12 +3789,17 @@ void NemoChonkModel::prepare_slot_vision(
         throw std::runtime_error("prepare_slot_vision: invalid slot_id");
     }
     if (!images.empty() && vision.loaded) {
-        int total_vis = 0;
-        for (const auto& img : images) total_vis += img.num_tokens();
-        int image_tokens = 0;
+        long long total_vis = 0;
+        for (const auto& img : images) total_vis += (long long)img.num_tokens();
+        long long image_tokens = 0;
         for (int32_t id : prompt_ids) image_tokens += (id == image_token_id);
         if (image_tokens != total_vis) {
             throw std::runtime_error("prepare_slot_vision: image token count mismatch");
+        }
+        if (total_vis > (long long)slots[(size_t)slot_id].vis_cap) {
+            throw std::runtime_error("prepare_slot_vision: request needs " + std::to_string(total_vis) +
+                                     " vision tokens but slot buffer holds " +
+                                     std::to_string(slots[(size_t)slot_id].vis_cap));
         }
     }
     if (tp_size > 1 && tp_rank == 0) {

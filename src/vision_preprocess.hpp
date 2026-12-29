@@ -1436,7 +1436,7 @@ inline bool decode_and_preprocess_nemochonk_image(
                     int iyk = std::max(0, std::min(src_h - 1, iy + k - 1));
                     acc += w[k] * tmp[(static_cast<size_t>(iyk) * out_w + x) * 3 + c];
                 }
-                dst[c] = acc;
+                dst[c] = std::max(0.0f, std::min(255.0f, acc));
             }
         }
     }

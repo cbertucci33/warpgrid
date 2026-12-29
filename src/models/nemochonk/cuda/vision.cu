@@ -100,7 +100,7 @@ __global__ void nemochonk_vision_bidir_attn(
     float m_val = -1e30f;
     float l_val = 0.0f;
     float acc = 0.0f;
-    __shared__ float sm_w[4];
+    __shared__ float sm_w[32];
     int lane = d & 31;
     int wid = d >> 5;
     int n_warps = (head_dim + 31) >> 5;
@@ -138,9 +138,9 @@ __global__ void nemochonk_vision_residual_add(
 }
 
 __global__ void nemochonk_vision_silu_mul(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    __nv_bfloat16* out,
     size_t N)
 {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -218,6 +218,18 @@ void launch_nemochonk_vision_scatter(
         streams, vis_embeds, vis_positions, n_vis, start_pos, T, dim, num_residuals, d_pos);
 }
 
+size_t NemoChonkVisionCuda::scratch_bytes_for(int patch_tokens, int merged_tokens) const {
+    auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~(size_t)255u; };
+    const size_t feat = (size_t)patch_size * (size_t)patch_size * (size_t)in_channels;
+    const size_t m_d = (size_t)merge_size * (size_t)merge_size * (size_t)hidden_size;
+    const size_t n = (size_t)std::max(0, patch_tokens);
+    const size_t m = (size_t)std::max(0, merged_tokens);
+    return align256(n * feat * sizeof(float)) + align256(n * feat * sizeof(__nv_bfloat16)) +
+           5u * align256(n * (size_t)hidden_size * sizeof(__nv_bfloat16)) +
+           2u * align256(n * (size_t)inter_size * sizeof(__nv_bfloat16)) +
+           2u * align256(m * m_d * sizeof(__nv_bfloat16));
+}
+
 NemoChonkVisionCuda::~NemoChonkVisionCuda() {
     for (void* p : allocs) cudaFree(p);
     if (image_scratch) { cudaFree(image_scratch); image_scratch = nullptr; }
@@ -256,8 +268,19 @@ bool NemoChonkVisionCuda::try_load(SafetensorsFile& st, const NemoChonkConfig& c
     rope_theta = vc.rope_theta;
     has_pre_mm_norm = vc.add_pre_mm_projector_layer_norm;
 
+    if (hidden_size <= 0 || hidden_size > 65536 || text_hidden <= 0 || text_hidden > 65536 ||
+        num_layers <= 0 || num_layers > 256 || num_heads <= 0 || num_heads > 128 ||
+        head_dim <= 0 || head_dim > 1024 || (head_dim % 4) != 0 ||
+        num_heads * head_dim != hidden_size || inter_size <= 0 || inter_size > 262144 ||
+        patch_size < 1 || patch_size > 128 || merge_size < 1 || merge_size > 8 ||
+        in_channels != 3) {
+        throw std::runtime_error("NemoChonk vision: unsupported vision config dimensions");
+    }
     auto ld = [&](const std::string& name) -> __nv_bfloat16* {
         const auto& m = st.info(name);
+        if (m.dtype != "BF16") {
+            throw std::runtime_error("NemoChonk vision: tensor " + name + " is not BF16");
+        }
         void* p = nullptr;
         CHECK_CUDA_V(cudaMalloc(&p, m.nbytes));
         allocs.push_back(p);
@@ -268,6 +291,35 @@ bool NemoChonkVisionCuda::try_load(SafetensorsFile& st, const NemoChonkConfig& c
         }
         return reinterpret_cast<__nv_bfloat16*>(p);
     };
+    auto expect_bf16 = [&](const std::string& name, size_t elems) {
+        const auto& m = st.info(name);
+        if (m.dtype != "BF16" || m.nbytes != elems * 2u) {
+            throw std::runtime_error("NemoChonk vision: tensor " + name + " shape/dtype mismatch");
+        }
+    };
+    const size_t h_elems = (size_t)hidden_size;
+    const size_t hh_elems = h_elems * h_elems;
+    const size_t hi_elems = h_elems * (size_t)inter_size;
+    const size_t m_elems = (size_t)merge_size * (size_t)merge_size;
+    expect_bf16("vision_encoder.patch_conv.weight",
+                h_elems * (size_t)in_channels * (size_t)patch_size * (size_t)patch_size);
+    expect_bf16("vision_encoder.ln_pre.weight", h_elems);
+    for (int i = 0; i < num_layers; ++i) {
+        const std::string pfx = "vision_encoder.transformer.layers." + std::to_string(i) + ".";
+        expect_bf16(pfx + "attention_norm.weight", h_elems);
+        expect_bf16(pfx + "ffn_norm.weight", h_elems);
+        expect_bf16(pfx + "attention.wq.weight", hh_elems);
+        expect_bf16(pfx + "attention.wk.weight", hh_elems);
+        expect_bf16(pfx + "attention.wv.weight", hh_elems);
+        expect_bf16(pfx + "attention.wo.weight", hh_elems);
+        expect_bf16(pfx + "feed_forward.w1.weight", hi_elems);
+        expect_bf16(pfx + "feed_forward.w2.weight", hi_elems);
+        expect_bf16(pfx + "feed_forward.w3.weight", hi_elems);
+    }
+    if (has_pre_mm_norm) expect_bf16("pre_mm_projector_norm.weight", h_elems);
+    expect_bf16("patch_merger.merging_layer.weight", h_elems * h_elems * m_elems);
+    expect_bf16("vision_language_adapter.w_in.weight", (size_t)text_hidden * h_elems);
+    expect_bf16("vision_language_adapter.w_out.weight", (size_t)text_hidden * (size_t)text_hidden);
 
     patch_conv_w = ld("vision_encoder.patch_conv.weight");
     ln_pre_w = ld("vision_encoder.ln_pre.weight");
@@ -289,6 +341,23 @@ bool NemoChonkVisionCuda::try_load(SafetensorsFile& st, const NemoChonkConfig& c
     merger_w = ld("patch_merger.merging_layer.weight");
     adapter_in_w = ld("vision_language_adapter.w_in.weight");
     adapter_out_w = ld("vision_language_adapter.w_out.weight");
+    // Preallocate worst-case single-image scratch at load (no request-time cudaMalloc): use
+    // the configured longest edge, aligned to the patch*merge grid.
+    {
+        const int side = patch_size * merge_size;
+        const int cfg_edge = std::max(1, std::max(vc.max_image_size > 0 ? vc.max_image_size : vc.image_size, 1));
+        if (cfg_edge > 16384) {
+            throw std::runtime_error("NemoChonk vision: max_image_size exceeds 16384");
+        }
+        const int max_edge = std::max(side, (cfg_edge / side) * side);
+        const int hp_max = max_edge / patch_size;
+        const int wp_max = hp_max;
+        const int tokens_max = (hp_max / merge_size) * (wp_max / merge_size);
+        const size_t need = scratch_bytes_for(hp_max * wp_max, tokens_max);
+        ensure_image_scratch(need);
+        CHECK_CUDA_V(cudaMemset(image_scratch, 0, need));
+        CHECK_CUDA_V(cudaDeviceSynchronize());
+    }
     loaded = true;
     fprintf(stderr, "[warpgrid-nemochonk] Loaded Vision Tower (%d layers, D=%d -> %d, %d heads, head_dim=%d, patch=%d, merge=%d, BF16)\n",
             num_layers, hidden_size, text_hidden, num_heads, head_dim, patch_size, merge_size);
@@ -312,33 +381,47 @@ void NemoChonkVisionCuda::encode_image(
     const int D = hidden_size;
     const int M_D = (merge_size * merge_size) * D;
 
+    if (gh <= 0 || gw <= 0 || patch_size <= 0 || merge_size <= 0 || in_channels != 3 ||
+        D <= 0 || inter_size <= 0 || text_hidden <= 0) {
+        throw std::runtime_error("NemoChonk vision: invalid image/config dimensions");
+    }
+    const int64_t expected_patches = (int64_t)N * (int64_t)feat;
+    if (expected_patches <= 0 || (int64_t)img.patches_f32.size() != expected_patches) {
+        throw std::runtime_error("NemoChonk vision: patch count does not match image grid");
+    }
     auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~(size_t)255u; };
+    const size_t need = scratch_bytes_for(N, M_tok);
+    if (!image_scratch || need > image_scratch_bytes) {
+        throw std::runtime_error("NemoChonk vision: image exceeds preallocated scratch");
+    }
     const size_t sz_patches_f32 = img.patches_f32.size() * sizeof(float);
     const size_t sz_feat = (size_t)N * (size_t)feat * sizeof(__nv_bfloat16);
     const size_t sz_n_d = (size_t)N * (size_t)D * sizeof(__nv_bfloat16);
     const size_t sz_inter = (size_t)N * (size_t)inter_size * sizeof(__nv_bfloat16);
     const size_t sz_merged = (size_t)M_tok * (size_t)M_D * sizeof(__nv_bfloat16);
-    const size_t need = align256(sz_patches_f32) + align256(sz_feat) + 8u * align256(sz_n_d) +
-                        3u * align256(sz_inter) + 2u * align256(sz_merged);
-    uint8_t* ws = ensure_image_scratch(need);
+    uint8_t* ws = image_scratch;
     size_t ws_off = 0;
     auto carve = [&](size_t sz) -> uint8_t* { uint8_t* p = ws + ws_off; ws_off += align256(sz); return p; };
 
     float* d_patches_f32 = reinterpret_cast<float*>(carve(sz_patches_f32));
     __nv_bfloat16* d_patches = reinterpret_cast<__nv_bfloat16*>(carve(sz_feat));
-    __nv_bfloat16* d_patch_out = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
     __nv_bfloat16* d_hidden = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
     __nv_bfloat16* d_norm = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
     __nv_bfloat16* d_q = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
     __nv_bfloat16* d_k = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
     __nv_bfloat16* d_v = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
-    __nv_bfloat16* d_attn = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
-    __nv_bfloat16* d_proj = reinterpret_cast<__nv_bfloat16*>(carve(sz_n_d));
     __nv_bfloat16* d_gate = reinterpret_cast<__nv_bfloat16*>(carve(sz_inter));
     __nv_bfloat16* d_up = reinterpret_cast<__nv_bfloat16*>(carve(sz_inter));
-    __nv_bfloat16* d_mlp = reinterpret_cast<__nv_bfloat16*>(carve(sz_inter));
     __nv_bfloat16* d_merged = reinterpret_cast<__nv_bfloat16*>(carve(sz_merged));
     __nv_bfloat16* d_proj_h = reinterpret_cast<__nv_bfloat16*>(carve(sz_merged));
+    // Aliased scratch (stream-ordered reuse): patch_out shares v (unused until qkv, and again
+    // free after the layer loop for the merger output); attn shares norm (free once qkv are
+    // computed); proj shares q (free once attention has consumed it); mlp output reuses gate
+    // in-place in the elementwise silu-mul kernel.
+    __nv_bfloat16* d_patch_out = d_v;
+    __nv_bfloat16* d_attn = d_norm;
+    __nv_bfloat16* d_proj = d_q;
+    __nv_bfloat16* d_mlp = d_gate;
 
     CHECK_CUBLAS_V(cublasSetStream(cublas, stream));
     auto gemm = [&](const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y, int M, int N_out, int K,

@@ -56,6 +56,7 @@ public:
     NemoChonkVisionCuda& operator=(const NemoChonkVisionCuda&) = delete;
     bool try_load(SafetensorsFile& st, const NemoChonkConfig& cfg, std::vector<uint8_t>& scratch);
     uint8_t* ensure_image_scratch(size_t nbytes);
+    size_t scratch_bytes_for(int patch_tokens, int merged_tokens) const;
     void encode_image(
         const PreprocessedImage& img,
         __nv_bfloat16* d_out_embeds,
