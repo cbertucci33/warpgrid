@@ -3093,6 +3093,17 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             vsl.vis_cap = kInitialVisCap;
         }
     }
+    // MTP KV stays in private per-slot linear buffers (positions are shifted by one relative to
+    // the target cache). Allocate them before the prefix-pool memory plan so the planner sees
+    // the real free memory instead of overcommitting the pool by their size.
+    if (mtp.loaded) {
+        for (auto& sl : slots) {
+            sl.mtp_idx_k_cache = reinterpret_cast<uint8_t*>(
+                gpu_alloc((size_t)max_seq_len * kNemoChonkIndexerRowBytes));
+            sl.mtp_kv_cache = reinterpret_cast<uint8_t*>(
+                gpu_alloc((size_t)max_seq_len * kNemoChonkKvRowBytes));
+        }
+    }
 
     const int elastic_min_t = supports_mtp_tap_ring()
         ? std::max(kMtpTapRingCap, max_packed_verify_rows)
@@ -3469,17 +3480,6 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     // Paged KV: when a prefix-cache pool exists, slots address their KV through block tables
     // directly in the shared pool; no per-slot full-length caches are allocated. Without a pool
     // (prefix cache disabled or does not fit), keep the legacy contiguous per-slot caches.
-    // MTP KV always stays in a private per-slot linear buffer: its token positions are shifted
-    // by one relative to the main cache, so mapping it through the shared prefix block table
-    // would overwrite the last published prefix block on every commit.
-    if (mtp.loaded) {
-        for (auto& sl : slots) {
-            sl.mtp_idx_k_cache = reinterpret_cast<uint8_t*>(
-                gpu_alloc((size_t)max_seq_len * kNemoChonkIndexerRowBytes));
-            sl.mtp_kv_cache = reinterpret_cast<uint8_t*>(
-                gpu_alloc((size_t)max_seq_len * kNemoChonkKvRowBytes));
-        }
-    }
     paged_kv = (num_kv_blocks > 0 && num_snapshots > 0);
     if (paged_kv) {
         // One extra entry per slot so the last block never needs an in-range sentinel.
