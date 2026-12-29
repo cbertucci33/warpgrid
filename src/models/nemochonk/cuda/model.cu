@@ -4125,7 +4125,8 @@ void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
 
 bool NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int snap_id) {
     if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return false;
-    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return false;
+    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots ||
+        snap_id >= (int)snapshots.size()) return false;
     {
         const auto& chk = snapshots[(size_t)snap_id];
         if (chk.pos <= 0 || (chk.pos % kKvBlockSize) != 0) return false;
@@ -4243,7 +4244,8 @@ bool NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int sn
 
 bool NemoChonkModel::restore_boundary_snapshot_checked(int slot_id, int snap_id) {
     if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return false;
-    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return false;
+    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots ||
+        snap_id >= (int)snapshots.size()) return false;
     const auto& sn = snapshots[(size_t)snap_id];
     if (sn.pos <= 0 || (sn.pos % kKvBlockSize) != 0) return false;
     if (sn.pos / kKvBlockSize > (int)slots[(size_t)slot_id].block_table.size()) return false;
