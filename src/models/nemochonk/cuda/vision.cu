@@ -383,7 +383,8 @@ void NemoChonkVisionCuda::encode_image(
     const int M_D = (merge_size * merge_size) * D;
 
     if (gh <= 0 || gw <= 0 || patch_size <= 0 || merge_size <= 0 || in_channels != 3 ||
-        D <= 0 || inter_size <= 0 || text_hidden <= 0) {
+        D <= 0 || inter_size <= 0 || text_hidden <= 0 || N <= 0 || N > 65535 ||
+        (int64_t)gh * (int64_t)gw > 1048576) {
         throw std::runtime_error("NemoChonk vision: invalid image/config dimensions");
     }
     const int64_t expected_patches = (int64_t)N * (int64_t)feat;
