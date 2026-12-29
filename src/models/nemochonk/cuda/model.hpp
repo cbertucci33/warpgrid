@@ -356,8 +356,6 @@ public:
     std::vector<__nv_bfloat16*> kv_pool_df2_v;
     uint8_t* kv_pool_mtp_idx_k = nullptr;
     uint8_t* kv_pool_mtp_kv = nullptr;
-    std::vector<__nv_bfloat16*> kv_pool_df2_k;
-    std::vector<__nv_bfloat16*> kv_pool_df2_v;
     bool paged_kv = false;
     int32_t* d_block_tables = nullptr;
     int d_block_tables_stride = 0;
