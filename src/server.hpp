@@ -445,10 +445,11 @@ class OpenAIServer : public HttpServerBase {
                 }) {
             if (do_warmup && max_slots > 0 && model_.max_seq_len > 1) {
                 try {
-                    int max_wu_t = std::min({model_.supports_dspark_tree() ? kMaxDraftTokens : 6,
+                    int max_wu_t = std::min({kMaxDraftTokens,
                                              model_.draft_k > 0 ? (model_.draft_k + 1) : 1,
                                              model_.max_batch_tokens, std::max(0, model_.max_seq_len - 1)});
-                    int wu_b = std::min({5, model_.draft_k, model_.max_batch_tokens, std::max(0, model_.max_seq_len - 1)});
+                    int wu_b = std::min({kMaxDraftTokens, model_.draft_k, model_.max_batch_tokens,
+                                         std::max(0, model_.max_seq_len - 1)});
                     if (max_wu_t >= 1) {
                         std::vector<int32_t> w_toks((size_t)std::max(kMaxDraftTokens, 32), 1);
                         std::vector<int32_t> w_out((size_t)std::max(kMaxDraftTokens, 32), 0);
@@ -463,18 +464,47 @@ class OpenAIServer : public HttpServerBase {
                                 for (int rep = 0; rep < 2; ++rep) {
                                     model_.forward_and_greedy(w_toks.data(), 1, 0, ws);
                                 }
+                                if constexpr (requires(ModelT& m, const int32_t* t, std::vector<float>& l, int s, int p) {
+                                        m.forward_logits(t, 1, p, l, s);
+                                    }) {
+                                    std::vector<float> w_logits;
+                                    for (int rep = 0; rep < 2; ++rep) {
+                                        model_.forward_logits(w_toks.data(), 1, 0, w_logits, ws);
+                                    }
+                                }
                                 model_.commit_dspark_context(1, 0, ws);
                             }
                             if (wu_b >= 1) {
-                                int wb_start = !model_.dflash2_dir.empty() ? 1 : (model_.has_dspark_confidence() ? std::min(3, wu_b) : std::min(2, wu_b));
                                 for (int ws = 0; ws < max_slots; ++ws) {
-                                    for (int wb = wb_start; wb <= wu_b; ++wb) {
+                                    for (int wb = 1; wb <= wu_b; ++wb) {
                                         for (int rep = 0; rep < 2; ++rep) {
                                             model_.draft_tokens(w_toks[0], 1, wb, w_drafts.data(), ws);
                                         }
                                     }
                                 }
+                                if constexpr (requires(ModelT& m, const DFlash2SelectParams& sp, int32_t* d,
+                                                       DraftTokenDist* q, int s) {
+                                        m.draft_mtp_sampled_tokens(0, 0, 1, sp, d, q, s);
+                                        m.supports_mtp_sampled_draft();
+                                    }) {
+                                    if (model_.supports_mtp_sampled_draft()) {
+                                        DFlash2SelectParams wsp{};
+                                        wsp.inv_temp = 1.0f;
+                                        wsp.top_p = 1.0f;
+                                        std::vector<int32_t> wsd((size_t)std::max(kMaxDraftTokens, 32), 0);
+                                        std::vector<DraftTokenDist> wsq((size_t)std::max(kMaxDraftTokens, 32));
+                                        for (int ws = 0; ws < max_slots; ++ws) {
+                                            for (int wb = 1; wb <= wu_b; ++wb) {
+                                                for (int rep = 0; rep < 2; ++rep) {
+                                                    model_.draft_mtp_sampled_tokens(w_toks[0], 1, wb, wsp,
+                                                                                    wsd.data(), wsq.data(), ws);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
+                            std::mt19937 w_rng(112358u);
                             for (int ws = 0; ws < max_slots; ++ws) {
                                 for (int wt = 2; wt <= max_wu_t; ++wt) {
                                     for (int rep = 0; rep < 2; ++rep) {
@@ -488,10 +518,21 @@ class OpenAIServer : public HttpServerBase {
                                             model_.forward_verify_greedy(w_toks.data(), wt, 1, w_out.data());
                                         }
                                     }
+                                    if constexpr (requires(ModelT& m, const int32_t* t, int n, int p, float temp,
+                                                           float top_p, std::mt19937& rng, int slot) {
+                                            m.forward_verify_sampled(t, n, p, temp, top_p, rng, nullptr, 0,
+                                                                     nullptr, 0.0f, nullptr, slot);
+                                        }) {
+                                        for (int rep = 0; rep < 2; ++rep) {
+                                            (void)model_.forward_verify_sampled(
+                                                w_toks.data(), wt, 1, 0.0f, 1.0f, w_rng, nullptr, 0,
+                                                nullptr, 0.0f, nullptr, ws);
+                                        }
+                                    }
                                 }
                             }
-                            for (int wbatch = 2; wbatch <= std::min(max_slots, 8); ++wbatch) {
-                                if (wbatch > model_.max_batch_tokens) break;
+                            int w_batch_cap = std::min({max_slots, model_.max_batch_tokens, 8});
+                            for (int wbatch = 2; wbatch <= w_batch_cap; ++wbatch) {
                                 std::vector<int32_t> b_toks((size_t)wbatch, 1), b_slots((size_t)wbatch, 0),
                                                            b_pos((size_t)wbatch, 0), b_out((size_t)wbatch, 0);
                                 for (int i = 0; i < wbatch; ++i) b_slots[(size_t)i] = i;
@@ -501,11 +542,11 @@ class OpenAIServer : public HttpServerBase {
                             }
                             for (int ws = 0; ws < max_slots; ++ws) {
                                 model_.reset_cache(ws);
-                                release_slot(ws);
+                                release_slot(ws, false);
                             }
                             double wu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wu0).count();
                             fprintf(stderr, "[server] warmed up & captured decode/spec CUDA graphs (slots=%d, T=1..%d, draft B=%d, batch B=2..%d) in %.1f ms\n",
-                                    max_slots, max_wu_t, wu_b, std::min(max_slots, 8), wu_ms);
+                                    max_slots, max_wu_t, wu_b, w_batch_cap, wu_ms);
                         } else {
                             for (int ws = 0; ws < max_slots; ++ws) {
                                 if (!slot_blocks[ws].empty()) release_slot(ws, false);
