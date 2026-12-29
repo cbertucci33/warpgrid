@@ -464,14 +464,6 @@ class OpenAIServer : public HttpServerBase {
                                 for (int rep = 0; rep < 2; ++rep) {
                                     model_.forward_and_greedy(w_toks.data(), 1, 0, ws);
                                 }
-                                if constexpr (requires(ModelT& m, const int32_t* t, std::vector<float>& l, int s, int p) {
-                                        m.forward_logits(t, 1, p, l, s);
-                                    }) {
-                                    std::vector<float> w_logits;
-                                    for (int rep = 0; rep < 2; ++rep) {
-                                        model_.forward_logits(w_toks.data(), 1, 0, w_logits, ws);
-                                    }
-                                }
                                 model_.commit_dspark_context(1, 0, ws);
                             }
                             if (wu_b >= 1) {
@@ -538,6 +530,18 @@ class OpenAIServer : public HttpServerBase {
                                 for (int i = 0; i < wbatch; ++i) b_slots[(size_t)i] = i;
                                 for (int rep = 0; rep < 2; ++rep) {
                                     model_.forward_batch_decode_greedy(b_toks.data(), b_slots.data(), b_pos.data(), wbatch, b_out.data());
+                                }
+                            }
+                            // Warm the logits decode graph last: it can mark mtp_context_valid false on
+                            // non-tap-ring paths, which must not perturb the draft/verify warmup above.
+                            if constexpr (requires(ModelT& m, const int32_t* t, std::vector<float>& l, int s, int p) {
+                                    m.forward_logits(t, 1, p, l, s);
+                                }) {
+                                for (int ws = 0; ws < max_slots; ++ws) {
+                                    std::vector<float> w_logits;
+                                    for (int rep = 0; rep < 2; ++rep) {
+                                        model_.forward_logits(w_toks.data(), 1, 0, w_logits, ws);
+                                    }
                                 }
                             }
                             for (int ws = 0; ws < max_slots; ++ws) {
