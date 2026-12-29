@@ -354,13 +354,14 @@ __global__ void store_ring_kv_batch_kernel(
     const int32_t* __restrict__ d_slot_arr,
     int T,
     int cap,
-    int kv_dim) {
+    int kv_dim,
+    int max_slots) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= T * kv_dim) return;
     const int t = idx / kv_dim;
     const int d = idx % kv_dim;
     const int slot = d_slot_arr[t];
-    if (slot < 0) return;
+    if (slot < 0 || slot >= max_slots) return;
     const int pos = ((d_pos_arr[t] % cap) + cap) % cap;
     const size_t dst = ((size_t)slot * (size_t)cap + (size_t)pos) * (size_t)kv_dim + (size_t)d;
     k_cache_base[dst] = k_in[idx];
@@ -1805,10 +1806,11 @@ void launch_store_ring_kv_batch(
     int T,
     int cap,
     int kv_dim,
+    int max_slots,
     cudaStream_t stream) {
     const int n = T * kv_dim;
     store_ring_kv_batch_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
-        k_in, v_in, k_cache_base, v_cache_base, d_pos_arr, d_slot_arr, T, cap, kv_dim);
+        k_in, v_in, k_cache_base, v_cache_base, d_pos_arr, d_slot_arr, T, cap, kv_dim, max_slots);
 }
 
 void launch_store_paged_kv(

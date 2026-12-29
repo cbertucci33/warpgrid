@@ -114,6 +114,7 @@ void launch_store_ring_kv_batch(
     int T,
     int cap,
     int kv_dim,
+    int max_slots,
     cudaStream_t stream);
 
 void launch_store_paged_kv(

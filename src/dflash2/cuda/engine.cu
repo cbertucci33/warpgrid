@@ -590,7 +590,7 @@ void DFlash2CudaEngine::store_context_kv_batch(
         }
         dflash2_cuda::launch_store_ring_kv_batch(
             d_ctx_k, d_ctx_v, k_cache[(size_t)l], v_cache[(size_t)l], d_ctx_pos, d_ctx_slot,
-            total, cap, kv_dim, stream);
+            total, cap, kv_dim, max_slots, stream);
     }
 }
 
