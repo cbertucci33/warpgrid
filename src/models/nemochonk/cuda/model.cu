@@ -3102,7 +3102,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 gpu_alloc((size_t)max_seq_len * kNemoChonkIndexerRowBytes));
             sl.mtp_kv_cache = reinterpret_cast<uint8_t*>(
                 gpu_alloc((size_t)max_seq_len * kNemoChonkKvRowBytes));
+            nc_cuda_check(cudaMemsetAsync(sl.mtp_idx_k_cache, 0,
+                (size_t)max_seq_len * kNemoChonkIndexerRowBytes, stream), "mtp_idx_touch");
+            nc_cuda_check(cudaMemsetAsync(sl.mtp_kv_cache, 0,
+                (size_t)max_seq_len * kNemoChonkKvRowBytes, stream), "mtp_kv_touch");
         }
+        nc_cuda_check(cudaStreamSynchronize(stream), "mtp_slot_touch_sync");
     }
 
     const int elastic_min_t = supports_mtp_tap_ring()
