@@ -135,8 +135,7 @@ NemoChonkModel::~NemoChonkModel() {
     if (h_cold_slots_pinned) { cudaFreeHost(h_cold_slots_pinned); h_cold_slots_pinned = nullptr; }
     if (h_verify_logits_pinned) { cudaFreeHost(h_verify_logits_pinned); h_verify_logits_pinned = nullptr; }
     for (auto& sl : slots) {
-        if (sl.d_vis_embeds) { cudaFree(sl.d_vis_embeds); sl.d_vis_embeds = nullptr; }
-        if (sl.d_vis_pos) { cudaFree(sl.d_vis_pos); sl.d_vis_pos = nullptr; }
+        // Vision buffers are gpu_alloc() members of owned_allocs and are freed with them below.
         sl.vis_count = 0;
         if (sl.decode_graph_exec) cudaGraphExecDestroy(sl.decode_graph_exec);
         if (sl.decode_graph) cudaGraphDestroy(sl.decode_graph);

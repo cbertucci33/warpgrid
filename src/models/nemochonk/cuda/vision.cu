@@ -1,4 +1,5 @@
 #include "models/nemochonk/cuda/vision.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
